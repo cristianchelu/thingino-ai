@@ -310,9 +310,9 @@ function About() {
         <li><b>Score</b> is the average precision (AP50, average of the three classes) on 2,181 pictures from fixed cameras that the nets were not trained on. The first number
           counts objects that cover about 64×64 pixels or more in what the net sees; the second counts small ones too. We also used these pictures to choose between nets, and they
           are our own, so the scores don't compare with scores from elsewhere.</li>
-        <li><b>Time on a T31</b> is the net alone, with the video running, in our own runtime, which isn't published.</li>
+        <li><b>Time on a T31</b> is the net alone, with the video running, in our own runtime, which isn't published. In thingino-ai's open OGX runtime, with the changes linked below, rv_e90 takes 56 ms instead of 53.</li>
       </ul>
-      <p className="ti-links"><a href={`${REPO}/tree/gh-pages`}>Source of this page</a></p>
+      <p className="ti-links"><a href={`${REPO}/releases/tag/model-rv_e90-v1`}>Download rv_e90 for the camera (OGX)</a> · <a href={`${REPO}/tree/models/rv-e90-384x224`}>The code to run it</a> · <a href={`${REPO}/tree/gh-pages`}>Source of this page</a></p>
       <p className="ti-note">The nets' weights are licensed <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>: free to use and change for anything
         non-commercial, with credit and under the same terms.</p>
     </section>
