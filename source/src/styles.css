@@ -30,3 +30,7 @@ a { color: var(--accent); } a:hover { color: #a8dbf5; }
 .ti-about { max-width: 75ch; margin-top: 40px; } .ti-about h2 { font-size: 15px; font-weight: 600; margin: 24px 0 6px; } .ti-about p { margin: 0 0 10px; } .ti-about ul { margin: 0; padding-left: 20px; } .ti-about li { margin-bottom: 8px; }
 .ti .ti-links { margin-top: 20px; }
 @media (max-width: 600px) { .st { padding: 14px 12px 40px; } }
+.ti-fig { margin: 10px 0 12px; } .ti-fig svg { display: block; width: 100%; max-width: 480px; height: auto; }
+.ti-fig text { font: 9px var(--text); fill: var(--muted); } .ti-fig .px, .ti-fig .ink { fill: var(--ink); font-weight: 600; }
+.ti-fig .pic { fill: var(--bg-2); stroke: var(--line-2); } .ti-fig .line { fill: none; stroke: #4a4e55; stroke-width: 1.2; } .ti-fig .cut { fill: none; stroke: var(--accent); stroke-width: 1.2; } .ti-fig .cutline { stroke: var(--accent); }
+.ti-fig .dog { fill: var(--cat); } .ti-fig .dog path { stroke: var(--cat); stroke-width: 1.6; } .ti-fig .arrow { fill: none; stroke: var(--muted); stroke-width: 1.2; } .ti-fig .tip { fill: var(--muted); } .ti-fig .net { fill: var(--accent-bg); stroke: var(--accent); }

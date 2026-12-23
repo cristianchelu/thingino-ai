@@ -270,6 +270,28 @@ export default function TryIt() {
   );
 }
 
+/** the two looks, with one dog's true width in each: 1920x1080 -> 384x224 is 5 times smaller, the close-up is cut at full size */
+function Dog({ x, y, k }: { x: number; y: number; k: number }) {
+  return <g transform={`translate(${x} ${y}) scale(${k})`} className="dog"><rect x={2} y={4} width={12} height={5} rx={2} /><rect x={12} y={1} width={5} height={5} rx={1.5} /><rect x={3} y={8} width={2} height={5} /><rect x={11} y={8} width={2} height={5} /><path d="M2 5 L-1 2" /></g>;
+}
+function TwoLooks() {
+  return (
+    <svg viewBox="0 0 304 146" role="img" aria-label="The camera's picture reaches the net twice: all of it made small, where the dog is 22 pixels wide, and the part that moved cut out at full size, where the dog is 110 pixels wide">
+      <defs><marker id="ti-head" viewBox="0 0 8 8" refX={7} refY={4} markerWidth={6} markerHeight={6} orient="auto"><path d="M0 0 L8 4 L0 8 z" className="tip" /></marker></defs>
+      <rect x={1} y={32} width={112} height={63} rx={3} className="pic" /><path d="M8 82 H106 M20 82 V56 L38 44 L56 56 V82" className="line" />
+      <Dog x={82} y={73} k={0.6} /><rect x={75} y={66} width={26} height={17} className="cut" />
+      <text x={57} y={109} textAnchor="middle">the camera's picture</text><text x={57} y={121} textAnchor="middle" className="px">1920 × 1080</text>
+      <path d="M116 50 C130 42 134 36 146 33" className="arrow" markerEnd="url(#ti-head)" /><path d="M103 76 C124 86 130 96 146 99" className="arrow" markerEnd="url(#ti-head)" />
+      <rect x={150} y={8} width={74} height={42} rx={2} className="pic" /><path d="M155 42 H219 M163 42 V25 L175 17 L187 25 V42" className="line" /><Dog x={204} y={36} k={0.4} />
+      <text x={187} y={63} textAnchor="middle">all of it, small: <tspan className="px">22 px</tspan></text>
+      <rect x={150} y={78} width={74} height={42} rx={2} className="pic cutline" /><Dog x={170} y={86} k={2} />
+      <text x={187} y={133} textAnchor="middle">what moved: <tspan className="px">110 px</tspan></text>
+      <path d="M228 31 C240 37 244 44 249 52" className="arrow" markerEnd="url(#ti-head)" /><path d="M228 98 C240 92 244 87 249 79" className="arrow" markerEnd="url(#ti-head)" />
+      <rect x={252} y={50} width={46} height={30} rx={5} className="net" /><text x={275} y={69} textAnchor="middle" className="ink">net</text>
+    </svg>
+  );
+}
+
 const REPO = "https://github.com/cristianchelu/thingino-ai";
 function About() {
   return (
@@ -277,7 +299,12 @@ function About() {
       <h2>What is this?</h2>
       <p>Three small neural nets that find people, cats and dogs, and vehicles. They were made to run on cheap security cameras with an Ingenic T31 chip and the
         open <a href="https://thingino.com">Thingino</a> firmware. This page runs the same nets in your browser.</p>
-      <p>A camera looks twice: once at the whole picture, made small, and once at a close-up of whatever moved. Draw a box on your picture to say what moved.</p>
+      <h2>Detect on motion: why there is a close-up</h2>
+      <figure className="ti-fig"><TwoLooks /></figure>
+      <p>To be fast, the net only gets a small copy of the camera's picture. A dog far down the garden is then 22 pixels wide, too little to recognise. So when
+        something moves, the camera also cuts that spot out of its full-size picture, and the dog is 110 pixels wide again. Reading the whole picture at full size would
+        be about 24 times the work.</p>
+      <p>Here you are the motion sensor: draw a box on your picture where something moved.</p>
       <h2>The numbers</h2>
       <ul>
         <li><b>Score</b> is the average precision (AP50, average of the three classes) on 2,181 pictures from fixed cameras that the nets were not trained on. The first number
