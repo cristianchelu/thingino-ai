@@ -33,12 +33,15 @@ static int cmp(const void *a, const void *b)
 	return x->idx < y->idx ? -1 : x->idx > y->idx;
 }
 
+/* plain comparisons: fminf / fmaxf are library calls on the camera, and NMS compares every candidate with every kept box */
 static float iou_of(const struct ogx_det *a, const struct ogx_det *b)
 {
-	float iw = fminf(a->x2, b->x2) - fmaxf(a->x1, b->x1), ih = fminf(a->y2, b->y2) - fmaxf(a->y1, b->y1);
+	float iw = (a->x2 < b->x2 ? a->x2 : b->x2) - (a->x1 > b->x1 ? a->x1 : b->x1);
+	float ih = (a->y2 < b->y2 ? a->y2 : b->y2) - (a->y1 > b->y1 ? a->y1 : b->y1);
 	float inter, u;
 
-	iw = iw > 0 ? iw : 0, ih = ih > 0 ? ih : 0;
+	if (!(iw > 0 && ih > 0))
+		return 0;
 	inter = iw * ih;
 	u = (a->x2 - a->x1) * (a->y2 - a->y1) + (b->x2 - b->x1) * (b->y2 - b->y1) - inter;
 	return inter / (u > 1e-9f ? u : 1e-9f);
