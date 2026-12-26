@@ -305,7 +305,7 @@ QREPORT = []
 I16REPORT = []
 
 
-def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False):
+def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False, in7=False):
     """ONNX -> OGX. Scales/zero points come from quant.scale_table over the WHOLE network body (the
     same table evalsim.py uses), whatever the cut."""
     QREPORT.clear()
@@ -320,7 +320,7 @@ def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False):
     model = ogx.Model()
     model.qmax = qmax
     idx, lutcache = {}, {}
-    vrange = {img: (0, 255)}
+    vrange = {img: (0, 127 if in7 else 255)}
     head_outs = {n.out for n in nodes if n.kind == 'head'}
     made = {n.out for n in nodes}
     model_outs = (until if isinstance(until, list) else [until]) if until else \
@@ -337,7 +337,7 @@ def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False):
             model.tensors.append(ogx.Tensor(name[-31:], [d[0], d[2], d[3], d[1]], ogx.U8, flags, sc, zp))
         idx[name] = len(model.tensors) - 1
         return idx[name]
-    tens(img, 1)
+    tens(img, 1 | (8 if in7 else 0))
     for n in nodes:
         ii = [tens(i) for i in n.ins]
         o = tens(n.out, 2 if n.out in model_outs else 0)
@@ -388,7 +388,7 @@ def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False):
                     macs = int(oh_w * shp[n.out][2] * oc * (ic // (oc if n.dw else 1)) * kh * kw)
                     wabs = np.abs(wq.astype(np.int64))
                     max_sabs = int(wabs.sum((1, 3)).max()) if k3rows else int(wabs.reshape(oc, -1).sum(1).max())
-                    fits_i16 = (not k3rows or (ic % 16 == 0 and oc % 32 == 0)) and (x_hi <= 127) and (x_span * max_sabs <= 65535)
+                    fits_i16 = (not k3rows or (ic % 16 == 0 and oc % 16 == 0)) and (x_hi <= 127) and (x_span * max_sabs <= 65535)
                     I16REPORT.append((n.name, macs, fits_i16, x_hi, x_span * max_sabs))
                 QREPORT.append((n.name, int(T.min()), int(T.max()), zp_out, post is not None))
                 if n.dw:
@@ -614,6 +614,7 @@ if __name__ == '__main__':
     ap.add_argument('--kmax', type=int, default=5, help='class hi = k-th largest per-image max (quant.py)')
     ap.add_argument('--zp', default='fit', choices=['fit', '128'])
     ap.add_argument('--act', default='pwl', choices=['pwl', 'lut'], help='pwl: fitted 32-segment table (fast vector requant); lut: exact 32 KB LUT')
+    ap.add_argument('--input7', action='store_true', help='the input codes stay under 128 (a picture in 4x4 cells, cells.py): lets the first layer use the T31 int16 path')
     ap.add_argument('--check', type=int, default=3, help='images for the per-layer check (0: skip)')
     ap.add_argument('--strict', action='store_true')
     ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping')
@@ -632,7 +633,7 @@ if __name__ == '__main__':
     check_ops(m0, a.until)
     quant.set_input(m0)
     scales = quant.get_scales(m0, a.cal, a.kmax, a.zp, a.scales, qmax=qmax)
-    mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, scales, a.act, qmax=qmax, i16_budget=(a.target == 't31'))
+    mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, scales, a.act, qmax=qmax, i16_budget=(a.target == 't31'), in7=a.input7)
     ogx.write(mdl, a.out)
     if QREPORT:
         print(f'qsum: {len(QREPORT)} convs, T min {min(r[1] for r in QREPORT)} max {max(r[2] for r in QREPORT)}, '

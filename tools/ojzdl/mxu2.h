@@ -103,6 +103,13 @@
 	".word (0x1c<<26)|((" MX_S(base) ")<<21)|(((" MX_S(off) ")&0x3ff)<<11)|((" MX_S(vd) ")<<6)|0x14\n\t"
 #define SU1Q(vd, off, base) \
 	".word (0x1c<<26)|((" MX_S(base) ")<<21)|(((" MX_S(off) ")&0x3ff)<<11)|((" MX_S(vd) ")<<6)|0x1c\n\t"
+/* LA1Q / LA1QX: 16-byte aligned loads (SIGILL otherwise); offset a multiple of 16, -8192..8176: 011100 | base | offset / 16:s10 | vd | 101100.
+ * On the T31 an aligned load holds only the load unit for its second cycle, so with two or more sums between loads it costs one cycle;
+ * LU1Q always costs two (measured 2026-12-26). */
+#define LA1Q(vd, off, base) \
+	".word (0x1c<<26)|((" MX_S(base) ")<<21)|((((" MX_S(off) ")>>4)&0x3ff)<<11)|((" MX_S(vd) ")<<6)|0x2c\n\t"
+#define LA1QX(vd, base, index) \
+	".word (0x1c<<26)|((" MX_S(base) ")<<21)|((" MX_S(index) ")<<16)|(0x10<<11)|((" MX_S(vd) ")<<6)|0x07\n\t"
 /* LU1QX: 011100 | base | index | 00000 | vd | 000111 ; address = base + index */
 #define LU1QX(vd, base, index) \
 	".word (0x1c<<26)|((" MX_S(base) ")<<21)|((" MX_S(index) ")<<16)|((" MX_S(vd) ")<<6)|0x07\n\t"
@@ -118,6 +125,9 @@
 /* XORIB: 011100 | 11 | imm:8 | vs | vd | 110000 ; d.b = s.b ^ imm */
 #define XORIB(vd, vs, imm) \
 	".word (0x1c<<26)|(0x3<<24)|((" MX_S(imm) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x30\n\t"
+/* ANDIB: 011100 | 00 | imm:8 | vs | vd | 110000 ; d.b = s.b & imm */
+#define ANDIB(vd, vs, imm) \
+	".word (0x1c<<26)|((" MX_S(imm) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x30\n\t"
 /* SRAI / SRARI / SRLI: 011100 | df:2 | 00 / 01 / 10 | imm:6 | vs | vd | 111001 */
 #define SRAI(vd, vs, n, df) \
 	".word (0x1c<<26)|((" MX_S(df) ")<<24)|((" MX_S(n) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x39\n\t"

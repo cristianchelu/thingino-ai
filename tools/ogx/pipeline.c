@@ -4,6 +4,7 @@
  *   pipeline [-e cpu|nna|oracle] [-n frames] [-r fps] [-p secs] [-u] [--conf c] model.ogx frames.nv12 anchors8 anchors16 anchors32
  *   pipeline ... -d dfl [--conf c] model.ogx frames.nv12      the YOLOv9 DFL heads (box8 cls8 box16 cls16 box32 cls32, ogxdec.c)
  *   pipeline ... -d ltrb [--conf c] model.ogx frames.nv12     the anchor-free RV heads (one per stride, 1 to 3 of them, ogxdec5.c)
+ * -m FILE: a model with a 4th input channel (motion map): FILE holds one byte a block, 0 still, else moved, 72 x 81 blocks.
  * --conf: score threshold of any decode (default 0.2).
  * -r paces the frames (a detector's rate, as a detector daemon would run it; default: back to back); -p prints a report every
  * secs seconds: frames, per-stage median / worst over that interval, VmRSS / VmHWM, detections (a soak).
@@ -63,12 +64,38 @@ static void *alloc64(size_t n)
 	return posix_memalign(&p, 64, n) ? NULL : p;
 }
 
+/* RGB [H][W][3] at the start of a buffer of [H][W][4] -> R, G, B, motion, in place (from the end). A net pixel reads the block its
+ * centre falls in: 128 still (the trainer's "nothing known"), 255 moved */
+static void put_motion(uint8_t *p, int W, int H, const uint8_t *g, int cols, int rows)
+{
+	uint32_t row[1024];
+
+	for (int y = H - 1, last = -1; y >= 0; y--) {
+		const uint8_t *s = p + (size_t)y * (size_t)W * 3;
+		uint32_t *d = (uint32_t *)(void *)(p + (size_t)y * (size_t)W * 4);
+		int r = (2 * y + 1) * rows / (2 * H);
+
+		if (r != last)
+			for (int x = 0; x < W; x++)
+				row[x] = g[r * cols + (2 * x + 1) * cols / (2 * W)] ? 0xff000000u : 0x80000000u;
+		last = r;
+		for (int x = W - 1; x >= 0; x--) {
+			uint32_t v;
+
+			memcpy(&v, s + 3 * x, 4);
+			d[x] = (v & 0xffffffu) | row[x];
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const char *eng = "cpu";
 	int ai = 1, nfr = 60, unl = 0, dfl = 0, ltrb = 0;
 	float conf = 0.2f;
 	double fps = 0, every = 0;
+	const char *mfile = NULL;
+	static uint8_t mgrid[72 * 81];
 
 	for (; ai < argc && argv[ai][0] == '-'; ai++)
 		if (!strcmp(argv[ai], "-e") && ai + 1 < argc)
@@ -79,6 +106,8 @@ int main(int argc, char **argv)
 			fps = atof(argv[++ai]);
 		else if (!strcmp(argv[ai], "-p") && ai + 1 < argc)
 			every = atof(argv[++ai]);
+		else if (!strcmp(argv[ai], "-m") && ai + 1 < argc)
+			mfile = argv[++ai];
 		else if (!strcmp(argv[ai], "-u"))
 			unl = 1;
 		else if (!strcmp(argv[ai], "-d") && ai + 1 < argc) {
@@ -204,6 +233,17 @@ int main(int argc, char **argv)
 				return fprintf(stderr, "dfl mode: stride-%d level grid %dx%d does not divide %dx%d\n", stride[l], hw[l][0], hw[l][1], H, W), 1;
 	}
 
+	int ic = in.dims[in.rank - 1];
+
+	if ((ic != 3 && ic != 4) || (ic == 4) != (mfile != NULL) || W > 1024)
+		return fprintf(stderr, "a %d-channel input: 3 without -m, 4 with it\n", ic), 1;
+	if (mfile) {
+		FILE *mf = fopen(mfile, "rb");
+
+		if (!mf || fread(mgrid, 1, sizeof(mgrid), mf) != sizeof(mgrid))
+			return fprintf(stderr, "%s: not a 72 x 81 motion map\n", mfile), 1;
+		fclose(mf);
+	}
 	uint8_t *rgb = alloc64(in.bytes);
 
 	if (!rgb)
@@ -221,6 +261,8 @@ int main(int argc, char **argv)
 
 		if (ojzdl_resize_nv12(rs, fr + (size_t)(f % K) * fsz, rgb))
 			return fprintf(stderr, "resize failed\n"), 1;
+		if (ic == 4)
+			put_motion(rgb, W, H, mgrid, 72, 81);
 		t1 = now_ms();
 		if (nn_run(h, inp, outs))
 			return fprintf(stderr, "nn_run failed\n"), 1;

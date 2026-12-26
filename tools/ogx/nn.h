@@ -46,6 +46,11 @@ struct nn *nn_load(const char *path);
 struct nn *nn_load_mem(const void *blob, size_t size);	/* the blob is copied */
 void nn_free(struct nn *h);				/* NULL is fine */
 
+/* One picture shape and its turned one (224x128, 128x224) with one copy of the weights: call it between runs, then ask nn_inputs /
+ * nn_outputs again. nn_share: h works in the memory of `with`, a model that is at least as large and outlives it. 0, or -1 */
+int nn_transpose(struct nn *h);
+int nn_share(struct nn *h, const struct nn *with);
+
 int nn_inputs(const struct nn *h, struct nn_tensor *t, int max);
 int nn_outputs(const struct nn *h, struct nn_tensor *t, int max);
 

@@ -21,24 +21,35 @@ import onnxruntime as ort
 
 SIZE = 320
 SIZE_WH = (SIZE, SIZE)      # (width, height) of the model input; set_input() changes it for a non-square model
+SIZE_C = 3                  # its channels: 3 = pictures; 4 = picture + a map (motion), from *.npy
 
 
 def set_input(m):
     """take the image size from the model's input (NCHW)"""
-    global SIZE_WH
+    global SIZE_WH, SIZE_C
     d = m.graph.input[0].type.tensor_type.shape.dim
-    SIZE_WH = (d[3].dim_value, d[2].dim_value)
+    SIZE_WH, SIZE_C = (d[3].dim_value, d[2].dim_value), d[1].dim_value
 
 
 def load_dir(dirs):
     """SIZE x SIZE RGB uint8 images of every *.jpg in `dirs` (sorted by path, no shuffling),
     squash-resized as Frigate does; every 4th image is grayscale replicated to 3 channels (a
     night-IR stand-in). Calibration and evaluation sets are separate directories, so they are
-    disjoint by construction and no tool depends on a shuffle."""
+    disjoint by construction and no tool depends on a shuffle.
+    A model with more than 3 input channels takes *.npy files instead: uint8 [H][W][C], as the camera would feed it."""
     from PIL import Image
     if isinstance(dirs, str):
         dirs = [dirs]
     out = []
+    if SIZE_C != 3:
+        for f in files_of(dirs):
+            a = np.load(f)
+            if a.dtype != np.uint8 or a.shape != (SIZE_WH[1], SIZE_WH[0], SIZE_C):
+                raise SystemExit(f'{f}: {a.dtype} {a.shape}, the model wants uint8 {(SIZE_WH[1], SIZE_WH[0], SIZE_C)}')
+            out.append(a)
+        if not out:
+            raise SystemExit(f'{dirs}: no *.npy, and the model has {SIZE_C} input channels')
+        return out
     for i, f in enumerate(sorted(f for d in dirs for f in glob.glob(d + '/*.jpg') + glob.glob(d + '/*.png'))):
         im = Image.open(f).convert('RGB')
         if i % 4 == 3 and not os.environ.get('OGX_NOGRAY'):	# OGX_NOGRAY=1: real camera frames, as captured
@@ -50,7 +61,7 @@ def load_dir(dirs):
 def files_of(dirs):
     if isinstance(dirs, str):
         dirs = [dirs]
-    return sorted(f for d in dirs for f in glob.glob(d + '/*.jpg'))
+    return sorted(f for d in dirs for f in glob.glob(d + ('/*.jpg' if SIZE_C == 3 else '/*.npy')))
 
 
 def get_scales(m, cal_dirs, kmax, zpmode, path=None, qmax=255):

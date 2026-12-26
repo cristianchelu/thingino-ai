@@ -16,6 +16,8 @@ Two things change on the way, both so that the result runs on an unmodified OGX:
             [1/4 1/2 1/4] x [1/4 1/2 1/4] conv: the same numbers everywhere but in the outermost ring of pixels (zero padding instead of
             repeated edges). --no-blur leaves the conv out: faster by a little, but not what the net was trained with.
 
+A net with a 4th input channel (the camera's motion map) keeps it: the ONNX takes R, G, B, map.
+
 Outputs, one per stride (ltrb16, ltrb32; HWC after conversion): 5 + classes channels = objectness, left, top, right, bottom, class scores.
 Decode: ogx_decode_ltrb_nms in tools/ogx/ogxdec5.h."""
 import argparse, json, os
@@ -31,8 +33,11 @@ def stem(w, b):
     """first conv on (YUV / 255 - 0.5) / 0.25 -> the same conv on RGB / 255. The chroma weights are averaged over the 2x2 blocks
     the net saw one chroma value for: no change on such a block, and a camera frame whose chroma varies within one is averaged as in training"""
     oc, ic, kh, kw = w.shape
-    assert (ic, kh, kw) == (3, 4, 4), 'the first conv is not a 3-channel 4x4: the 2x2 chroma blocks do not fall inside it'
+    assert ic in (3, 4) and (kh, kw) == (4, 4), 'the first conv is not a 3- or 4-channel 4x4: the 2x2 chroma blocks do not fall inside it'
     w = w.astype(np.float64)
+    if ic == 4:                                         # Y, U, V + a map (motion: 128 still, 255 moved), scaled like them and passed on as it is
+        w3, b3 = stem(w[:, :3], b)
+        return np.concatenate([w3, 4 * w[:, 3:]], 1), b3 - 2 * w[:, 3].sum((1, 2))
     for c in (1, 2):
         m = w[:, c].reshape(oc, 2, 2, 2, 2).mean((2, 4))
         w[:, c] = m.repeat(2, 1).repeat(2, 2)
@@ -85,7 +90,7 @@ def build(g, weights, W, H, blur=True):
             raise SystemExit('unknown step %s' % s['op'])
         name[o] = out
     vi = lambda n, c, d: helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, c, H // d, W // d])
-    gr = helper.make_graph(nodes, g['net'], [vi(name[0], 3, 1)], [vi(heads[o], ch[o], s) for o, s in zip(g['outputs'], g['strides'])], inits)
+    gr = helper.make_graph(nodes, g['net'], [vi(name[0], g['inputs'], 1)], [vi(heads[o], ch[o], s) for o, s in zip(g['outputs'], g['strides'])], inits)
     m = helper.make_model(gr, opset_imports=[helper.make_opsetid('', 13)], producer_name='thingino-ai rv_onnx.py')
     m.ir_version = 8
     onnx.checker.check_model(m, full_check=True)

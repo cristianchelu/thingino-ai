@@ -51,9 +51,10 @@ static const uint8_t *clamp_post(uint8_t *post, int lo, int hi)
 	return post;
 }
 
+/* x_hi > 127: one sum per nibble of x (qs.nib), whose budget is 65535 / 15 */
 static int dadds_pw_case(int ic, int oc, int npx, int x_lo, int x_hi, int lo, int hi, int qps)
 {
-	int w_budget = 65535 / (x_hi - x_lo), ch_off = qps ? 24 : 0, out_s = qps ? qps : oc, nbad = 0;
+	int nib = x_hi > 127, w_budget = 65535 / (nib ? 15 : x_hi - x_lo), ch_off = qps ? 24 : 0, out_s = qps ? qps : oc, nbad = 0;
 	int8_t *w = malloc((size_t)oc * ic);
 	uint8_t *x = malloc((size_t)npx * ic), *qa = malloc((size_t)npx * oc), *qb0 = malloc((size_t)npx * out_s + GUARD + 16);
 	uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15), post[256];
@@ -79,14 +80,14 @@ static int dadds_pw_case(int ic, int oc, int npx, int x_lo, int x_hi, int lo, in
 			rem -= v < 0 ? -v : v;
 			wsum += v;
 		}
-		T[o] = 150 + (int32_t)(rnd() % 350);
+		T[o] = nib ? 3000 + (int32_t)(rnd() % 9000) : 150 + (int32_t)(rnd() % 350);
 		B[o] = -wsum * ((x_lo + x_hi) / 2) + ((int32_t)(rnd() % 96) - 16) * T[o];
 	}
 	for (long i = 0; i < (long)npx * ic; i++)	/* the range ends often: the wrap is at the extremes */
 		x[i] = (uint8_t)(rnd() % 4 == 0 ? (rnd() & 1 ? x_lo : x_hi) : x_lo + (int)(rnd() % (unsigned)(x_hi - x_lo + 1)));
 	snprintf(what, sizeof(what), "dadds pw ic %d oc %d npx %d x [%d, %d] out [%d, %d] qps %d", ic, oc, npx, x_lo, x_hi, lo, hi, qps);
 	if (mx2_prepare(&mc, w, 1, 1, oc, ic) || !mx2_qsum_safe(w, 1, oc, ic, B, T) ||
-	    mx2_qsum_prepare(&qs, w, 1, oc, ic, B, T, pt, x_lo, x_hi) || !qs.fit || !qs.dadds_ok) {
+	    mx2_qsum_prepare(&qs, w, 1, oc, ic, B, T, pt, x_lo, x_hi) || !qs.fit || (nib ? !qs.nib || qs.dadds_ok : !qs.dadds_ok)) {
 		printf("%s: not on the DADDS.h path\n", what);
 		exit(1);
 	}
@@ -100,6 +101,48 @@ static int dadds_pw_case(int ic, int oc, int npx, int x_lo, int x_hi, int lo, in
 	nbad = out_check(what, qb, qa, npx, oc, qps, ch_off);
 	mx2_qsum_free(&qs), mx2_free(&mc);
 	free(sc), free(w), free(x), free(qa), free(qb0), free(S), free(B), free(T);
+	return nbad;
+}
+
+/* 8 float outputs of a 1x1 straight from the registers (mx2_pw_head8) against the naive sums and nna_head */
+static int head8_case(int ic, int npx)
+{
+	int8_t *w = malloc((size_t)8 * ic);
+	uint8_t *x = malloc((size_t)npx * ic);
+	int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * 8), B[8];
+	float Fl[8], *qa = malloc(sizeof(float) * (size_t)npx * 8), *qb = malloc(sizeof(float) * ((size_t)npx * 8 + 16));
+	struct mx2conv mc;
+	int nbad = 0;
+
+	for (int i = 0; i < 8 * ic; i++)
+		w[i] = (int8_t)((int)(rnd() % 255) - 127);
+	for (int o = 0; o < 8; o++)
+		B[o] = (int32_t)(rnd() % 2000001) - 1000000, Fl[o] = 1e-6f * (float)(1 + rnd() % 1000);
+	for (int i = 0; i < npx * ic; i++)
+		x[i] = (uint8_t)(rnd() % 4 == 0 ? (rnd() & 1 ? 0 : 255) : rnd());
+	if (mx2_prepare(&mc, w, 1, 1, 8, ic) || !mc.wi16)
+		return printf("head8 ic %d: not prepared\n", ic), 1;
+	for (int p = 0; p < npx; p++)
+		for (int o = 0; o < 8; o++) {
+			S[p * 8 + o] = 0;
+			for (int i = 0; i < ic; i++)
+				S[p * 8 + o] += w[o * ic + i] * x[p * ic + i];
+		}
+	nna_head(S, npx, 8, B, Fl, qa);
+	memset(qb, 0xa5, sizeof(float) * ((size_t)npx * 8 + 16));
+	void *sc = malloc(mx2_scratch_bytes(&mc, 8));
+	struct mx2rq rq = { B, Fl, NULL, 0, NULL, NULL, 0.0f, 0, NULL, NULL, 1 };
+
+	mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, 8, ic, x, 1, npx, ic, &rq, (uint8_t *)qb, 0, sc);
+	if (memcmp(qa, qb, sizeof(float) * (size_t)npx * 8))
+		printf("DIFF head8 ic %d npx %d\n", ic, npx), nbad = 1;
+	for (size_t i = 0; i < 64; i++)
+		if (((uint8_t *)(qb + npx * 8))[i] != 0xa5) {
+			printf("DIFF head8 ic %d npx %d: wrote past its end\n", ic, npx), nbad = 1;
+			break;
+		}
+	mx2_free(&mc);
+	free(sc), free(w), free(x), free(S), free(qa), free(qb);
 	return nbad;
 }
 
@@ -154,6 +197,53 @@ static int dadds_dw_case(int oc, int st, int pad, int padx, int H, int W, int lo
 	nbad = out_check(what, qb, qa, npx, oc, qps, ch_off);
 	mx2_dw_free(&dq);
 	free(w), free(x), free(qa), free(qb0), free(S), free(B), free(T);
+	return nbad;
+}
+
+/* the 4x4 stride 4 patch conv of a picture (conv_patch4): 3 or 4 channels, full 8-bit input, against the general path's sums + the
+ * reference requant. exact: a T without an exact reciprocal in some channel, the corrected requant */
+static int patch4_case(int ic, int oc, int H, int W, int lo, int hi, int qps, int exact, int ext)
+{
+	int OH = H / 4, OW = W / 4, npx = OH * OW, ch_off = qps ? 16 : 0, out_s = qps ? qps : oc, nbad;
+	int8_t *w = malloc((size_t)16 * oc * ic);
+	uint8_t *x = malloc((size_t)H * W * ic), *qa = malloc((size_t)npx * oc), *qb0 = malloc((size_t)npx * out_s + GUARD + 16);
+	uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15), post[256];
+	int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc), *B = malloc(sizeof(int32_t) * (size_t)oc), *T = malloc(sizeof(int32_t) * (size_t)oc);
+	const uint8_t *pt = clamp_post(post, lo, hi);
+	struct mx2conv mc;
+	struct mx2qs qs;
+	char what[96];
+
+	for (int o = 0; o < oc; o++) {
+		int wsum = 0;
+
+		for (int t = 0; t < 16; t++)
+			for (int i = 0; i < ic; i++) {
+				int8_t v = ext ? ((t + i + o) & 1 ? 127 : -127) : (int8_t)((int)(rnd() % 255) - 127);
+
+				w[((size_t)t * oc + o) * ic + i] = v;
+				wsum += v;
+			}
+		T[o] = (exact ? 30000 : 900) + (int32_t)(rnd() % 3000);
+		B[o] = -4 * wsum * 128 + ((int32_t)(rnd() % 96) - 48) * T[o];
+	}
+	for (long i = 0; i < (long)H * W * ic; i++)
+		x[i] = (uint8_t)(rnd() % 4 == 0 || ext ? (rnd() & 1 ? 0 : 255) : rnd() % 256);
+	snprintf(what, sizeof(what), "patch4 ic %d oc %d %dx%d out [%d, %d] qps %d%s", ic, oc, H, W, lo, hi, qps, ext ? " extreme" : "");
+	if (mx2_prepare(&mc, w, 4, 4, oc, ic) || !mx2_qsum_safe(w, 16, oc, ic, B, T) || mx2_qsum_prepare(&qs, w, 16, oc, ic, B, T, pt, 0, 255)) {
+		printf("%s: setup\n", what);
+		exit(1);
+	}
+	void *sc = malloc(mx2_scratch_bytes(&mc, oc));
+	struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs, 0 };
+
+	mx2_conv(&mc, 4, 4, 4, 0, 0, 0, oc, ic, x, H, W, ic, S, sc);
+	nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
+	memset(qb, 0xa5, (size_t)npx * out_s + GUARD);
+	mx2_conv_lut(&mc, 4, 4, 4, 0, 0, 0, oc, ic, x, H, W, ic, &rq, qb + ch_off, qps, sc);
+	nbad = out_check(what, qb, qa, npx, oc, qps, ch_off);
+	mx2_qsum_free(&qs), mx2_free(&mc);
+	free(sc), free(w), free(x), free(qa), free(qb0), free(S), free(B), free(T);
 	return nbad;
 }
 
@@ -309,7 +399,7 @@ static int dadds_shapes_test(int *ncases)
 	/* dense 3x3: ic, oc (32-output pairs: 1..4), both strides, symmetric and bottom/right padding, pixel tails
 	 * (npx % 4 != 0, also blocks that straddle output rows), bands of several rows and of one (rows over 16 KB:
 	 * ic 128 x W 140), both segment modes, a padding code inside the range (x_lo 5), aligned channel offsets */
-	static const int k3_ics[] = { 16, 32, 64, 128 }, k3_ocs[] = { 32, 64, 96, 128 };
+	static const int k3_ics[] = { 16, 32, 64, 112, 128, 160 }, k3_ocs[] = { 16, 32, 48, 64, 128 };
 	static const int k3_hw[][2] = { { 5, 7 }, { 9, 13 }, { 14, 24 }, { 3, 140 } };
 	for (size_t a = 0; a < sizeof(k3_ics) / sizeof(*k3_ics); a++)
 		for (size_t b = 0; b < sizeof(k3_ocs) / sizeof(*k3_ocs); b++)
@@ -331,6 +421,27 @@ static int dadds_shapes_test(int *ncases)
 		for (int sg = 1; sg <= 3; sg += 2, n++)
 			nbad += dadds_k3_case(32, 64, odd[k].st, odd[k].pad, odd[k].padx, 9, odd[k].H, odd[k].W, 3, 66, 0, 63, odd[k].qx ? 64 + odd[k].qx : 0, sg);
 	nbad += dadds_k3_limit(), n += 6;
+	{	/* picture patches: tile counts around the 32-tile strip and the 4-tile block, sizes that leave pixels over */
+		static const int hw[][2] = { { 4, 4 }, { 8, 12 }, { 11, 30 }, { 9, 127 }, { 8, 128 }, { 5, 133 }, { 12, 260 }, { 16, 384 } };
+
+		for (int ic = 3; ic <= 4; ic++)
+			for (int oc = 16; oc <= 48; oc += 16)
+				for (size_t c = 0; c < sizeof(hw) / sizeof(*hw); c++)
+					for (int v = 0; v < 4; v++, n++)
+						nbad += patch4_case(ic, oc, hw[c][0], hw[c][1], v == 1 ? 3 : 0, v == 2 ? 255 : 63, v == 3 ? oc + 32 : 0, v == 2, v == 1);
+	}
+	{	/* all 8 bits of x: groups of 32 only, tails, wide outputs, odd chunk counts, more than one L1 step */
+		static const int c[][3] = { { 32, 32, 4 }, { 32, 32, 67 }, { 32, 32, 133 }, { 16, 32, 131 }, { 16, 64, 260 }, { 48, 32, 45 }, { 32, 96, 90 }, { 64, 32, 33 }, { 128, 64, 21 } };
+
+		for (size_t k = 0; k < sizeof(c) / sizeof(*c); k++)
+			for (int v = 0; v < 3; v++) {
+				n++;
+				nbad += dadds_pw_case(c[k][0], c[k][1], c[k][2], 0, 255, v == 1 ? 3 : 0, v ? 63 : 255, v == 2 ? c[k][1] + 48 : 0);
+			}
+		for (int ic = 16; ic <= 128; ic += ic < 64 ? 16 : 64)
+			for (int npx = 1; npx <= 85; npx += 7)
+				n++, nbad += head8_case(ic, npx);
+	}
 	*ncases = n;
 	return nbad;
 }

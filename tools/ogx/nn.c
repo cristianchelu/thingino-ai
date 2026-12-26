@@ -184,6 +184,28 @@ void nn_free(struct nn *h)
 	free(h);
 }
 
+int nn_transpose(struct nn *h)
+{
+	int rc = -1;
+
+	lock();
+	if (h && !g_bp)
+		rc = ogx_transpose(h->m);
+	unlock();
+	return rc;
+}
+
+int nn_share(struct nn *h, const struct nn *with)
+{
+	int rc = -1;
+
+	lock();
+	if (h && with)
+		rc = ogx_share_arena(h->m, with->m);
+	unlock();
+	return rc;
+}
+
 static void describe(const struct nn *h, int t, struct nn_tensor *o)
 {
 	ogx_tensor_info(h->m, t, o->name, &o->rank, o->dims, &o->dtype, &o->scale, &o->zp);

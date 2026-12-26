@@ -18,7 +18,7 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
 - dims for rank 4 are **NHWC** (N = 1); rank 3 is HWC. Other ranks are plain row-major. The runtime
   keeps HWC uint8 code tensors with pixel stride `ps` (>= C) as `nna_conv` consumes them.
 - dtype: 0 u8 code, 1 i8, 2 i32, 3 f32, 4 f16. Real value = `scale * (code - zp)`.
-- flags: bit0 model input, bit1 model output, bit2 **persistent state** (reserved for recurrent caches; the
+- flags: bit0 model input, bit1 model output, bit3 a model input whose codes stay under 128 (`convert.py --input7`; the runtime may use int16 sums on it), bit2 **persistent state** (reserved for recurrent caches; the
   executor ignores it and the converter never sets it).
 - view: `view_parent >= 0` means this tensor is a channel slice of the parent (channel offset
   `view_ch_off`, parent pixel stride `view_ps`). Reserved for zero-copy Concat/Split; the converter always writes -1.

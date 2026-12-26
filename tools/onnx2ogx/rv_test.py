@@ -18,7 +18,7 @@ W, H = 160, 128
 rng = np.random.default_rng(3)
 
 
-def net():
+def net(inputs=3):
     steps, arr, at = [], [], 0
 
     def conv(i, o, cin, cout, k, s, p, relu=True):
@@ -28,10 +28,10 @@ def net():
         steps.append(dict(op='conv', out=o, k=k, s=s, p=p, cin=cin, cout=cout, relu=relu, w=at, b=at + w.size, **{'in': [i]}))
         arr.extend((w.ravel(), b))
         at += w.size + b.size
-    conv(0, 1, 3, 32, 4, 4, 0), conv(1, 2, 32, 32, 3, 2, 1), conv(2, 3, 32, 32, 3, 2, 1), conv(3, 4, 32, 32, 3, 2, 1)
+    conv(0, 1, inputs, 32, 4, 4, 0), conv(1, 2, 32, 32, 3, 2, 1), conv(2, 3, 32, 32, 3, 2, 1), conv(3, 4, 32, 32, 3, 2, 1)
     steps.extend(({'op': 'up2', 'in': [4], 'out': 5}, {'op': 'cat', 'in': [3, 5], 'out': 6}))
     conv(6, 7, 64, 8, 1, 1, 0, False), conv(4, 8, 32, 8, 1, 1, 0, False)
-    return dict(net='rv_test', steps=steps, outputs=[7, 8], strides=[16, 32], inputs=3), np.concatenate(arr)
+    return dict(net='rv_test', steps=steps, outputs=[7, 8], strides=[16, 32], inputs=inputs), np.concatenate(arr)
 
 
 def bilinear2(x):
@@ -45,7 +45,7 @@ def bilinear2(x):
 
 
 def direct(g, w, planes):
-    """the net as trained: planes [3, H, W] of Y, U, V values 0..255"""
+    """the net as trained: planes [3 or 4, H, W] of Y, U, V (and motion) values 0..255"""
     t = {0: (planes / 255 - 0.5) / 0.25}
     for s in g['steps']:
         a = [t[i] for i in s['in']]
@@ -83,18 +83,21 @@ def damaged(exe, t):
     print('8 damaged models refused at load')
 
 
-def main():
-    exe = os.path.abspath(sys.argv[1])
-    g, w = net()
+def run(exe, inputs):
+    g, w = net(inputs)
     img = np.kron(rng.integers(0, 256, (H // 8, W // 8, 3)), np.ones((8, 8, 1))).astype(np.uint8)
     img = np.clip(img + rng.integers(-20, 21, img.shape), 0, 255).astype(np.uint8)
     f = img @ rv_onnx.YUV.T + np.array([0, 128, 128])                   # not rounded: the fold is exact, 8-bit planes are not
     f[..., 1:] = f[..., 1:].reshape(H // 2, 2, W // 2, 2, 2).mean((1, 3)).repeat(2, 0).repeat(2, 1)
+    if inputs == 4:                                                     # a motion map: 128 still, 255 moved, in blocks that fit no stride
+        mo = np.where(rng.random((H // 10 + 1, W // 6 + 1)) < 0.2, 255, 128).repeat(10, 0).repeat(6, 1)[:H, :W, None].astype(np.uint8)
+        img, f = np.concatenate([img, mo], 2), np.concatenate([f, mo], 2)
     want = direct(g, w, f.transpose(2, 0, 1))
     with tempfile.TemporaryDirectory() as t:
         os.mkdir(t + '/cal')
         for i in range(8):
-            Image.fromarray(np.roll(img, 13 * i, 1)).save(t + '/cal/%d.png' % i)
+            a = np.roll(img, 13 * i, 1)
+            np.save(t + '/cal/%d.npy' % i, a) if inputs == 4 else Image.fromarray(a).save(t + '/cal/%d.png' % i)
         m = rv_onnx.build(g, w, W, H)
         onnx.save(m, t + '/m.onnx')
         m.graph.output.append(onnx.ValueInfoProto(name='t1'))
@@ -118,6 +121,11 @@ def main():
         print('ONNX = the net (largest difference %.1e), cpu and mxu2-ref = golden' % max(d[0].max(), d[2].max()))
         damaged(exe, t)
     print('ok')
+
+
+def main():
+    for inputs in (3, 4):
+        run(os.path.abspath(sys.argv[1]), inputs)
 
 
 if __name__ == '__main__':

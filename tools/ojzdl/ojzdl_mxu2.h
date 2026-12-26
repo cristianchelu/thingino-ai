@@ -90,6 +90,13 @@ size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t
                               const int16_t *mid16, const int32_t *bfp, const float *rcpp,
                               int lo, int hi, uint8_t *dst, size_t dst_stride);
 
+/* The same 1x1 for inputs that use all 8 bits, or weights whose sum outgrows 16 bits: x = 16 h + l, one 16-bit sum for each nibble.
+ * Needs 15 sum |w| <= 65535 per channel (any weights up to 34 inputs), ci % 16 == 0, co % 32 == 0; mid16 for x in 0..15 and
+ * bfp with 4 (16 + 1) mid. Returns pixels done (npx & ~3). */
+size_t ojzdl_pw_nib_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t *wp, int co,
+                            const int16_t *mid16, const int32_t *bfp, const float *rcpp,
+                            int lo, int hi, uint8_t *dst, size_t dst_stride);
+
 /* Modular int16 DADDS.h dense 3x3 + exact qs_fit epilogue, 4 px x 32 output blocks, every
  * output group sweeping all oh x ow pixels (the caller sizes the band so its rows stay in L1).
  * band: raw u8 rows (padding included) at pitch rs; output pixel (oy, ox) reads rows

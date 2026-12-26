@@ -105,6 +105,7 @@ struct ogx {
 	struct oop *op;
 	uint8_t *lut;		/* scratch NNA_SILU_LUT for a fused A_SILU conv on an engine without the MXU3 requant */
 	uint8_t *arena;		/* every tensor, placed at load by liveness (plan_arena) */
+	int arena_shared;	/* the arena is another model's (ogx_share_arena) */
 	long arena_bytes, sum_bytes;
 	double *ms;		/* per op, summed over the runs, when timing is on */
 	int runs;
@@ -151,6 +152,8 @@ static float rdf(const uint8_t *p) { float v; memcpy(&v, p, 4); return v; }
  * indices, inclusive: an op's input and output overlap, so they never alias) are disjoint. Model outputs
  * live to the end of the run. Largest first, each at the lowest 64-aligned offset that clears every
  * already placed tensor it overlaps in time. */
+static void arena_views(struct ogx *m);
+
 static int plan_arena(struct ogx *m)
 {
 	int *ord = malloc(sizeof(int) * (size_t)m->nt);
@@ -224,12 +227,45 @@ static int plan_arena(struct ogx *m)
 	if (posix_memalign((void **)&m->arena, 64, (size_t)(top ? top : 64)))
 		return -1;
 	memset(m->arena, 0, (size_t)top);
+	arena_views(m);
+	return 0;
+}
+
+static void arena_views(struct ogx *m)
+{
 	for (int i = 0; i < m->nt; i++)
 		if (m->t[i].view_parent < 0)
 			m->t[i].data = m->arena + m->t[i].off;
 	for (int i = 0; i < m->nt; i++)
 		if (m->t[i].view_parent >= 0)
 			m->t[i].data = m->t[m->t[i].view_parent].data + m->t[i].view_ch_off;
+}
+
+int ogx_share_arena(struct ogx *m, const struct ogx *with)
+{
+	if (m == with || m->arena_shared || with->arena_shared || m->arena_bytes > with->arena_bytes)
+		return -1;
+	free(m->arena);
+	m->arena = with->arena, m->arena_shared = 1;
+	arena_views(m);
+	return 0;
+}
+
+int ogx_transpose(struct ogx *m)
+{
+	for (int i = 0; i < m->no; i++) {
+		const struct oop *o = &m->op[i];
+
+		if (o->type != T_CONV && o->type != T_CONCAT && o->type != T_SLICE && o->type != T_ADD && o->type != T_RESIZE)
+			return fprintf(stderr, "ogx: op %d: type %u cannot be turned\n", i, o->type), -1;
+		if (o->type == T_CONV && o->kh != o->kw)
+			return fprintf(stderr, "ogx: op %d: a %ux%u conv cannot be turned\n", i, o->kh, o->kw), -1;
+	}
+	for (int i = 0; i < m->nt; i++) {
+		uint32_t *d = m->t[i].dims + m->t[i].rank - 3, h = d[0];
+
+		d[0] = d[1], d[1] = h;
+	}
 	return 0;
 }
 
@@ -242,7 +278,9 @@ void ogx_free(struct ogx *m)
 			nna_rec_free(m->op[i].nd.rec);
 			rec_used[m->op[i].nd.rec] = 0;
 		}
-	free(m->arena), free(m->ms);
+	if (!m->arena_shared)
+		free(m->arena);
+	free(m->ms);
 	free(m->S), free(m->lut), free(m->cols);
 	free(m->mx_scratch);
 	for (int i = 0; m->op && i < m->no; i++)
@@ -428,7 +466,7 @@ static int add_bound(int32_t wa, int32_t wb, int32_t B, int32_t T, int a, int b)
 static void compute_tensor_ranges(struct ogx *m)
 {
 	for (int t = 0; t < m->nt; t++)
-		m->t[t].vmin = 0, m->t[t].vmax = 255;
+		m->t[t].vmin = 0, m->t[t].vmax = m->t[t].flags & 8 ? 127 : 255;	/* 8: an input whose codes stay under 128 */
 	for (int i = 0; i < m->no; i++) {
 		const struct oop *o = &m->op[i];
 		struct otensor *y = &m->t[o->out[0]];
@@ -1090,7 +1128,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (!o->qs_state)
 				o->qs_state = mx2_qsum_safe((const int8_t *)o->w, (int)(o->kh * o->kw), (int)o->oc, o->groups > 1 ? 1 : (int)o->ic, o->B, o->T) ? 1 : -1;
 			qsum = o->qs_state > 0, fuse_ok = qsum;
-		} else if (o->act == A_HEAD && o->groups == 1 && !yqps && (o->oc % 16) == 0 &&
+		} else if (o->act == A_HEAD && o->groups == 1 && !yqps && ((o->oc % 16) == 0 || o->oc == 8) &&
 			   o->kh == 1 && o->kw == 1 && o->stride == 1 && o->pad == 0 &&
 			   xps == (int)o->ic && (o->ic % 16) == 0) {
 			fuse_ok = 1;		/* the f32 head output straight from the registers: no sums through memory */
@@ -1405,11 +1443,19 @@ static void drop_op(struct ogx *m, struct oop *o)
 	}
 }
 
+/* the mxu2 engine: this conv has run on weights of its own (conv_mxu2 packs a copy), nothing reads the file's again */
+static int mx_owns_w(const struct oop *o)
+{
+	if (!g_mxu2 || (o->act == A_QSUM && !o->qs_state))
+		return 0;
+	return o->groups == 1 ? o->mx_state > 0 && (o->act != A_QSUM || o->qs_v_ok) : o->dw_state > 0;
+}
+
 int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check)
 {
 	int keep_w = getenv("OGX_KEEP_W") != NULL;
 
-	if (m->wdropped && (!be || check)) {
+	if (m->wdropped && ((!be && !g_mxu2) || check)) {
 		fprintf(stderr, "ogx: the raw weights were released after the first NNA run: CPU / -c runs need OGX_KEEP_W=1\n");
 		return -1;
 	}
@@ -1423,7 +1469,7 @@ int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check
 
 		if ((m->op[i].type == T_CONV ? run_conv(m, i, be, check) : run_copy(m, i, be, check)))
 			return -1;
-		if (be && !check && keep_w == 0 && m->op[i].type == T_CONV)
+		if (!check && keep_w == 0 && m->op[i].type == T_CONV && (be || mx_owns_w(&m->op[i])))
 			drop_op(m, &m->op[i]);
 		if (m->ms)
 			m->ms[i] += now_ms() - t0;

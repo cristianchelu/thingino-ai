@@ -52,7 +52,7 @@ int mx2_prepare(struct mx2conv *c, const int8_t *w, int kh, int kw, int oc, int 
 	void *wp = NULL;
 
 	c->kp = rup(k, 16), c->ocp = rup(oc, 4);
-	c->wi16 = NULL;
+	c->wi16 = NULL, c->wr = NULL;
 	wbytes = (size_t)c->ocp * (size_t)c->kp;
 	if (posix_memalign(&wp, 16, wbytes ? wbytes : 16))
 		wp = NULL;
@@ -71,18 +71,30 @@ int mx2_prepare(struct mx2conv *c, const int8_t *w, int kh, int kw, int oc, int 
 				c->w[(long)o * c->kp + t * ic + i] = v;
 				c->fold[o] += 128 * v;
 			}
-	if (kh == 1 && kw == 1 && (ic & 15) == 0 && (oc & 15) == 0 && ic <= PW_I16_MAX_IC) {
+	if (CONV_HAVE_MXU2 && kh == 4 && kw == 4 && (ic == 3 || ic == 4) && (oc & 15) == 0) {
+		void *wr = NULL;
+
+		if (posix_memalign(&wr, 16, (size_t)oc * 64))
+			return mx2_free(c), -1;
+		c->wr = wr;
+		memset(c->wr, 0, (size_t)oc * 64);
+		for (int o = 0; o < oc; o++)
+			for (int ky = 0; ky < 4; ky++)
+				memcpy(c->wr + (size_t)o * 64 + (size_t)ky * 16, c->w + (size_t)o * (size_t)c->kp + (size_t)(ky * 4 * ic), (size_t)(4 * ic));
+	}
+	if (kh == 1 && kw == 1 && (ic & 15) == 0 && (((oc & 15) == 0 && ic <= PW_I16_MAX_IC) || oc == 8)) {
+		int nv = oc == 8 ? 2 : 4;
 		void *wp16 = NULL;
 
 		if (posix_memalign(&wp16, 16, (size_t)oc * (size_t)ic * sizeof(int16_t)))
 			return mx2_free(c), -1;
 		c->wi16 = wp16;
-		for (int og = 0; og < oc / 16; og++)
+		for (int og = 0; og < (oc + 15) / 16; og++)
 			for (int p = 0; p < ic / 2; p++)
-				for (int v = 0; v < 4; v++)
+				for (int v = 0; v < nv; v++)
 					for (int o = 0; o < 4; o++) {
 						int oci = 16 * og + 4 * v + o;
-						size_t dst = ((((size_t)og * (size_t)(ic / 2) + (size_t)p) * 4 + (size_t)v) * 4 + (size_t)o) * 2;
+						size_t dst = ((((size_t)og * (size_t)(ic / 2) + (size_t)p) * (size_t)nv + (size_t)v) * 4 + (size_t)o) * 2;
 
 						c->wi16[dst + 0] = (int16_t)w[(long)oci * ic + 2 * p];
 						c->wi16[dst + 1] = (int16_t)w[(long)oci * ic + 2 * p + 1];
@@ -93,8 +105,8 @@ int mx2_prepare(struct mx2conv *c, const int8_t *w, int kh, int kw, int oc, int 
 
 void mx2_free(struct mx2conv *c)
 {
-	free(c->w), free(c->wi16), free(c->fold);
-	c->w = NULL, c->wi16 = NULL, c->fold = NULL;
+	free(c->w), free(c->wi16), free(c->wr), free(c->fold);
+	c->w = NULL, c->wi16 = NULL, c->wr = NULL, c->fold = NULL;
 }
 
 size_t mx2_scratch_bytes(const struct mx2conv *c, int oc)
@@ -281,6 +293,76 @@ static inline void stem_pack_px(const int8_t *r0, const int8_t *r1, const int8_t
 /* one pixel's requant through the LUT: q[c] = lut[clamp(rint(f32(s[c] + B[c]) * Fl[c])) + 1]; s may carry the conv fold */
 static inline void rq_begin(void);
 static inline void rq_begin_fit(float amul);
+#if CONV_HAVE_MXU2
+/* 4x4 stride 4 patches of a picture (ic 3 or 4). A tile's row is 4 * ic <= 16 bytes, so it is one unaligned load from the picture:
+ * no bytes are gathered, and the bytes of the next tile that ic 3 also loads meet zero weights (mx2conv.wr). */
+#define P4_KP 64
+/* n tiles of x ^ 0x80 to d[tile][4 rows][16]; sp = the first tile, rs = bytes per picture row, end = the picture's end (no byte
+ * past it is read) */
+static void mx2_pack_patch4(int8_t *d, const uint8_t *sp, size_t rs, int n, int ic, const uint8_t *end)
+{
+	for (int j = 0; j < n; j++, sp += 4 * ic, d += P4_KP) {
+		if ((size_t)(end - sp) < 3 * rs + 16) {
+			for (int ky = 0; ky < 4; ky++)
+				xor80((uint8_t *)d + ky * 16, sp + (size_t)ky * rs, 4 * ic);
+			continue;
+		}
+		register const uint8_t *r0 __asm__("$8") = sp;
+		register const uint8_t *r1 __asm__("$9") = sp + rs;
+		register const uint8_t *r2 __asm__("$10") = r1 + rs;
+		register const uint8_t *r3 __asm__("$11") = r2 + rs;
+		register int8_t *o __asm__("$12") = d;
+
+		__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(1, 0, GP1) LU1Q(2, 0, GP2) LU1Q(3, 0, GP3)
+				 XORIB(0, 0, 0x80) XORIB(1, 1, 0x80) XORIB(2, 2, 0x80) XORIB(3, 3, 0x80)
+				 SU1Q(0, 0, GP4) SU1Q(1, 16, GP4) SU1Q(2, 32, GP4) SU1Q(3, 48, GP4)
+				 : : "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(o) : "memory");
+	}
+}
+#define P4_CHUNK(k, D)                                                                                   \
+	LU1Q(0, (k) * 16, GP0) LU1Q(1, (k) * 16, GP1) LU1Q(2, (k) * 16, GP2) LU1Q(3, (k) * 16, GP3)      \
+	LU1Q(4, (k) * 16, GP4) LU1Q(5, (k) * 16, GP5) LU1Q(6, (k) * 16, GP6) LU1Q(7, (k) * 16, GP7)      \
+	D(0) D(1) D(2) D(3)
+/* acc[p][16] = sums of n4 (a multiple of 4) packed tiles with the weights wr of 16 outputs */
+static void mx2_dot_patch4(const int8_t *xs, int n4, const int8_t *w, int32_t *acc)
+{
+	{
+		register const void *ctl __asm__("$8") = c3_hsum_ctl;
+
+		__asm__ volatile(LI(31, 1, DF_H) LU1Q(28, 0, GP0) LU1Q(29, 16, GP0) LU1Q(30, 32, GP0)
+				 : : "r"(ctl), "m"(c3_hsum_ctl) : "memory");
+	}
+	for (int o = 0; o < 16; o += 4)
+		for (int px = 0; px < n4; px += 4) {
+			{
+				register const int8_t *x0 __asm__("$8") = xs + (size_t)px * P4_KP;
+				register const int8_t *x1 __asm__("$9") = x0 + P4_KP;
+				register const int8_t *x2 __asm__("$10") = x1 + P4_KP;
+				register const int8_t *x3 __asm__("$11") = x2 + P4_KP;
+				register const int8_t *w0 __asm__("$12") = w + (size_t)o * P4_KP;
+				register const int8_t *w1 __asm__("$13") = w0 + 64;
+				register const int8_t *w2 __asm__("$14") = w1 + 64;
+				register const int8_t *w3 __asm__("$15") = w2 + 64;
+
+				__asm__ volatile(P4_CHUNK(0, C3_DOT0) P4_CHUNK(1, C3_DOT) P4_CHUNK(2, C3_DOT) P4_CHUNK(3, C3_DOT)
+						 : : C3_IN : "memory");
+			}
+			{
+				register const void *ctl __asm__("$8") = c3_hsum_ctl[3];
+				register int32_t *a0 __asm__("$9") = acc + (size_t)px * 16 + o;
+				register int32_t *a1 __asm__("$10") = a0 + 16;
+				register int32_t *a2 __asm__("$11") = a1 + 16;
+				register int32_t *a3 __asm__("$12") = a2 + 16;
+
+				__asm__ volatile(LU1Q(7, 0, GP0)
+						 C3_SUM2(0, 1) SU1Q(10, 0, GP1) SU1Q(2, 0, GP2)
+						 C3_SUM2(2, 3) SU1Q(10, 0, GP3) SU1Q(2, 0, GP4)
+						 : : "r"(ctl), "r"(a0), "r"(a1), "r"(a2), "r"(a3), "m"(c3_hsum_ctl) : "memory");
+			}
+		}
+}
+#endif
+
 static inline int rq_fit_ok(const struct mx2rq *rq, const uint8_t *q, int qps, int noc);
 static inline int qs_fit_ok(const struct mx2rq *rq, const uint8_t *q, int qps, int oc)
 {
@@ -311,6 +393,7 @@ static void mx2_pw_i16_fit(const struct mx2conv *c, int oc, int ic, const uint8_
 static void mx2_pw_i16_silu(const struct mx2conv *c, int oc, int ic, const uint8_t *x, long npx, const struct mx2rq *rq, uint8_t *q, int qps);
 static void mx2_pw_i16_qs(const struct mx2conv *c, int oc, int ic, const uint8_t *x, long npx, const struct mx2qs *qs, uint8_t *q, int qps);
 static void mx2_pw_head(const struct mx2conv *c, int oc, int ic, const uint8_t *x, long npx, const int32_t *B, const float *Fl, float *out);
+static void mx2_pw_head8(const struct mx2conv *c, int ic, const uint8_t *x, long npx, const int32_t *B, const float *Fl, float *out);
 #else
 static inline int qs_fit_one(int32_t acc, int32_t bf4_128, float rcp, int lo, int hi);
 #endif
@@ -327,6 +410,14 @@ static inline void conv_epilogue(const struct mx2conv *c, int oc, const int32_t 
 	(void)qstride;
 
 	if (rq) {		/* fused: the strip's sums are still in cache, S never goes through memory */
+		if (rq->head) {		/* act 4 without the vector kernels (mx2_pw_head, mx2_pw_head8): bf = B + fold here */
+			float *f = (float *)(void *)q;
+
+			for (int j = 0; j < n; j++)
+				for (int o = 0; o < oc; o++)
+					f[(p0 + j) * oc + o] = (float)(acc[(long)j * co + o] + bf[o]) * rq->Fl[o];
+			return;
+		}
 		if (rq->qsum) {
 #if !CONV_HAVE_MXU2
 			if (qs_fit_ok(rq, q, qps, oc)) {
@@ -636,6 +727,46 @@ static void conv_3x3_ring(const struct mx2conv *c, int stride, int pad, int pad_
 	free(heap);
 }
 
+#if CONV_HAVE_MXU2
+/* the whole patch conv: STRIP tiles at a time into L1, then every group of 16 outputs. rcp: qs->rcp or 1 / T.
+ * 0 done, -1 not a requant this path has. */
+static __attribute__((noinline)) int conv_patch4(const struct mx2conv *c, int oc, int ic, const uint8_t *x, int H, int W, const int32_t *bf,
+						  const float *rcp, const struct mx2rq *rq, uint8_t *q, int qps, int qstride)
+{
+	int8_t xs[STRIP * P4_KP] __attribute__((aligned(16)));
+	int32_t acc16[STRIP * 16] __attribute__((aligned(16)));
+	int OH = H / 4, OW = W / 4, fit = qs_fit_ok(rq, q, qps, oc), exact = !fit && qs_exact_ok(rq, q, qps, oc);
+	int tab = !fit && !exact && !rq->qsum && rq_fit_ok(rq, q, qps, oc);
+
+	if (!fit && !exact && !tab)
+		return -1;
+	memset(xs, 0, sizeof(xs));
+	for (int oy = 0; oy < OH; oy++)
+		for (int p = 0; p < OW; p += STRIP) {
+			int n = OW - p < STRIP ? OW - p : STRIP;
+			const uint8_t *sp = x + ((size_t)oy * 4 * (size_t)W + (size_t)p * 4) * (size_t)ic;
+			uint8_t *d = q + ((size_t)oy * (size_t)OW + (size_t)p) * (size_t)qstride;
+
+			mx2_pack_patch4(xs, sp, (size_t)W * (size_t)ic, n, ic, x + (size_t)H * (size_t)W * (size_t)ic);
+			for (int og = 0; og < oc; og += 16) {
+				mx2_dot_patch4(xs, rup(n, 4), c->wr + (size_t)og * P4_KP, acc16);
+				if (fit) {
+					qs_fit_begin(rq->qs->lo, rq->qs->hi);
+					qs_fit_strip16(acc16, n, bf + og, rcp + og, d + og, qstride, rq->qs->lo);
+				} else if (exact) {
+					qs_exact_begin(rq->qs->lo, rq->qs->hi);
+					qs_exact_strip16(acc16, n, bf + og, rcp + og, rq->T + og, d + og, qstride, rq->qs->lo, rq->qs->hi);
+				} else {
+					rq_begin();
+					rq_begin_fit(rq->amul);
+					rq_strip16(acc16, n, bf + og, rq->Fl + og, d + og, qstride, rq->anc);
+				}
+			}
+		}
+	return 0;
+}
+#endif
+
 static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
 		      const uint8_t *x, int H, int W, int ps, int32_t *S, void *scratch, const struct mx2rq *rq, uint8_t *q, int qps)
 {
@@ -676,6 +807,9 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 	long p0_start = 0;
 
 #if CONV_HAVE_MXU2
+	if (c->wr && rq && stride == 4 && pad == 0 && pad_x == 0 && ps == ic && W >= 4 && H >= 4 && !getenv("OGX_NOPATCH4") &&
+	    conv_patch4(c, oc, ic, x, H, W, bf, rcp_use, rq, q, qps, qstride) == 0)
+		return;
 	if (direct && rq && rq->qsum && rq->qs && rq->qs->dadds_ok && rq->qs->taps == 1 && npx >= 4 && use_dadds()) {
 		long n4 = (long)ojzdl_pw_dadds_qs_mxu2(x, (size_t)npx, ic, rq->qs->wp16, oc,
 						       rq->qs->mid16, rq->qs->bfp_mid, rq->qs->rcpp,
@@ -684,6 +818,16 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 		if (n4 == npx)
 			return;
 		p0_start = n4;
+	} else if (direct && rq && rq->qsum && rq->qs && rq->qs->nib && npx >= 4 && (qstride & 15) == 0 && ((uintptr_t)q & 15) == 0 && use_dadds()) {
+		long n4 = (long)ojzdl_pw_nib_qs_mxu2(x, (size_t)npx, ic, rq->qs->wp16, oc, rq->qs->mid16, rq->qs->bfp_mid, rq->qs->rcpp,
+						     rq->qs->lo, rq->qs->hi, q, (size_t)qstride);
+
+		if (n4 == npx)
+			return;
+		p0_start = n4;
+	} else if (direct && rq && rq->head && c->wi16 && oc == 8) {
+		mx2_pw_head8(c, ic, x, npx, rq->B, rq->Fl, (float *)(void *)q);
+		return;
 	} else if (direct && rq && rq->head && c->wi16 && (oc & 15) == 0) {
 		mx2_pw_head(c, oc, ic, x, npx, rq->B, rq->Fl, (float *)(void *)q);
 		return;
@@ -1453,12 +1597,12 @@ int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic
 	/* 1x1 (K = ic) or dense 3x3 (K = 9 ic, (ky, kx, ci) order; w is [tap][oc][ic]). A dense 3x3 whose
 	 * whole sum does not fit 16 bits may still fit per kernel row: nseg 3 keeps one mid per row and
 	 * the kernel widens each row into int32 before the next. */
-	if ((taps == 1 || (taps == 9 && (oc & 31) == 0)) && (ic & 15) == 0 && (oc & 15) == 0 && x_lo >= 0 && x_hi <= 127 &&
+	if ((taps == 1 || taps == 9) && (ic & 15) == 0 && (oc & 15) == 0 && x_lo >= 0 && x_hi <= (taps == 1 ? 255 : 127) &&
 	    x_lo <= x_hi) {
 		int64_t *mid = malloc(sizeof(int64_t) * 3 * (size_t)oc);
-		int fit16 = 0, K = taps * ic, nseg = 1;
+		int fit16 = 0, K = taps * ic, nseg = 1, nib = 0;
 
-		for (nseg = 1; mid && !fit16 && nseg <= (taps == 9 ? 3 : 1); nseg += 2) {
+		for (nseg = 1; mid && !fit16 && x_hi <= 127 && nseg <= (taps == 9 ? 3 : 1); nseg += 2) {
 			int L = K / nseg;
 
 			fit16 = 1;
@@ -1474,6 +1618,16 @@ int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic
 				}
 		}
 		nseg -= 2;
+		if (mid && !fit16 && taps == 1 && (oc & 31) == 0) {	/* one sum per nibble of x */
+			fit16 = nib = nseg = 1;
+			for (int o = 0; fit16 && o < oc; o++) {
+				int64_t smin, smax;
+
+				qs_chan_span(w, o, oc, ic, 0, K, 0, 15, &smin, &smax);
+				fit16 = smax - smin <= 65535;
+				mid[o] = (smin + smax + 1) >> 1;
+			}
+		}
 		if (fit16) {
 			void *wp = NULL;
 
@@ -1504,10 +1658,11 @@ int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic
 
 					for (int sg = 0; sg < nseg; sg++)
 						msum += mid[(size_t)sg * oc + co];
-					qs->bfp_mid[og * 16 + k] = (int32_t)((int64_t)B[co] + 128LL * T[co] + 4LL * msum);
+					qs->bfp_mid[og * 16 + k] = (int32_t)((int64_t)B[co] + 128LL * T[co] + (nib ? 68LL : 4LL) * msum);
 					qs->rcpp[og * 16 + k] = qs->rcp[co];
 				}
-			qs->dadds_ok = 1;
+			qs->dadds_ok = !nib;
+			qs->nib = nib;
 			qs->taps = taps;
 			qs->nseg = nseg;
 		}
@@ -3119,6 +3274,69 @@ static void mx2_pw_i16_fit(const struct mx2conv *c, int oc, int ic, const uint8_
 /* 1x1 act 4 (head): the mx2_pw_i16_fit dot (int16 weights, raw u8 inputs zero-extended, exact
  * int32 sums in v12..v27), then the head requant fused per 4 px x 16 oc block: out = (acc + B) * Fl
  * stored as f32. The last npx % 4 pixels go through scalar C. */
+/* the same for 8 outputs: v12..v19 = pixels 0..3 x outputs 0..3, 4..7; v8, v9 weights, v20..v23 the pixels' input pairs, v4..v7 zero-extended inputs */
+#define PWH8_PAIR(k, woff, OP) \
+	LU1Q(8, (woff), GP4) LU1Q(9, (woff) + 16, GP4) \
+	REPI(20, 4, k, DF_W) REPI(21, 5, k, DF_W) REPI(22, 6, k, DF_W) REPI(23, 7, k, DF_W) \
+	OP(12, 8, 20, DF_W) OP(14, 8, 21, DF_W) OP(16, 8, 22, DF_W) OP(18, 8, 23, DF_W) \
+	OP(13, 9, 20, DF_W) OP(15, 9, 21, DF_W) OP(17, 9, 22, DF_W) OP(19, 9, 23, DF_W)
+#define PWH8_CHUNK(OP0) \
+	LU1Q(0, 0, GP0) LU1Q(1, 0, GP1) LU1Q(2, 0, GP2) LU1Q(3, 0, GP3) \
+	SHUFV(4, 30, 0, 31) SHUFV(5, 30, 1, 31) SHUFV(6, 30, 2, 31) SHUFV(7, 30, 3, 31) \
+	PWH8_PAIR(0, 0, OP0) PWH8_PAIR(1, 32, DADDS) PWH8_PAIR(2, 64, DADDS) PWH8_PAIR(3, 96, DADDS) \
+	SHUFV(4, 30, 0, 29) SHUFV(5, 30, 1, 29) SHUFV(6, 30, 2, 29) SHUFV(7, 30, 3, 29) \
+	PWH8_PAIR(0, 128, DADDS) PWH8_PAIR(1, 160, DADDS) PWH8_PAIR(2, 192, DADDS) PWH8_PAIR(3, 224, DADDS)
+static void mx2_pw_head8(const struct mx2conv *c, int ic, const uint8_t *x, long npx, const int32_t *B, const float *Fl, float *out)
+{
+	long px;
+
+	{
+		register const void *ap0 __asm__("$8") = ap_sel[0];
+		register const void *ap1 __asm__("$9") = ap_sel[1];
+		register const void *pb __asm__("$10") = B;
+		register const void *pf __asm__("$11") = Fl;
+
+		__asm__ volatile(LI(30, 0, DF_H) LU1Q(31, 0, GP0) LU1Q(29, 0, GP1) LU1Q(24, 0, GP2) LU1Q(25, 16, GP2) LU1Q(26, 0, GP3) LU1Q(27, 16, GP3)
+				 : : "r"(ap0), "r"(ap1), "r"(pb), "r"(pf), "m"(ap_sel) : "memory");
+	}
+	for (px = 0; px + 4 <= npx; px += 4) {
+		for (int c0 = 0; c0 < ic; c0 += 16) {
+			register const uint8_t *x0 __asm__("$8") = x + px * (long)ic + c0;
+			register const uint8_t *x1 __asm__("$9") = x0 + ic;
+			register const uint8_t *x2 __asm__("$10") = x0 + 2 * ic;
+			register const uint8_t *x3 __asm__("$11") = x0 + 3 * ic;
+			register const int16_t *wp __asm__("$12") = c->wi16 + (size_t)c0 * 8;
+
+			if (c0)
+				__asm__ volatile(PWH8_CHUNK(DADDS) : : "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(wp) : "memory");
+			else
+				__asm__ volatile(PWH8_CHUNK(DOTPS) : : "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(wp) : "memory");
+		}
+		{
+			register float *o0 __asm__("$8") = out + px * 8;
+
+			__asm__ volatile(
+				ADD(12, 12, 24, DF_W) ADD(13, 13, 25, DF_W) ADD(14, 14, 24, DF_W) ADD(15, 15, 25, DF_W)
+				ADD(16, 16, 24, DF_W) ADD(17, 17, 25, DF_W) ADD(18, 18, 24, DF_W) ADD(19, 19, 25, DF_W)
+				V_CVTS(12, 12) V_CVTS(13, 13) V_CVTS(14, 14) V_CVTS(15, 15) V_CVTS(16, 16) V_CVTS(17, 17) V_CVTS(18, 18) V_CVTS(19, 19)
+				V_FMUL(12, 12, 26) V_FMUL(13, 13, 27) V_FMUL(14, 14, 26) V_FMUL(15, 15, 27)
+				V_FMUL(16, 16, 26) V_FMUL(17, 17, 27) V_FMUL(18, 18, 26) V_FMUL(19, 19, 27)
+				SU1Q(12, 0, GP0) SU1Q(13, 16, GP0) SU1Q(14, 32, GP0) SU1Q(15, 48, GP0)
+				SU1Q(16, 64, GP0) SU1Q(17, 80, GP0) SU1Q(18, 96, GP0) SU1Q(19, 112, GP0)
+				: : "r"(o0) : "memory");
+		}
+	}
+	for (; px < npx; px++)
+		for (int o = 0; o < 8; o++) {
+			const int8_t *wr = c->w + (size_t)o * c->kp;
+			int32_t s = 0;
+
+			for (int i = 0; i < ic; i++)
+				s += (int32_t)wr[i] * (int)x[px * (long)ic + i];
+			out[px * 8 + o] = (float)(s + B[o]) * Fl[o];
+		}
+}
+
 static void mx2_pw_head(const struct mx2conv *c, int oc, int ic, const uint8_t *x, long npx,
 			const int32_t *B, const float *Fl, float *out)
 {

@@ -42,6 +42,19 @@ typedef struct {
 	OP(4, 8, 16, DF_H) OP(5, 9, 16, DF_H)                        \
 	OP(6, 8, 17, DF_H) OP(7, 9, 17, DF_H)
 #define PW_STEP(k) PW_STEP_OP(k, DADDS)
+/* the same with the next pair's weights (16-byte aligned) loaded behind the sums; PW_LAST: nothing to load */
+#define PW_STEPA(k, OP, L)                                           \
+	REPI(14, 10, k, DF_H) REPI(15, 11, k, DF_H)                  \
+	REPI(16, 12, k, DF_H) REPI(17, 13, k, DF_H)                  \
+	OP(0, 8, 14, DF_H) OP(2, 8, 15, DF_H)                        \
+	OP(4, 8, 16, DF_H) OP(6, 8, 17, DF_H) L(8, (k) * 32 + 32, GP4)  \
+	OP(1, 9, 14, DF_H) OP(3, 9, 15, DF_H)                        \
+	OP(5, 9, 16, DF_H) OP(7, 9, 17, DF_H) L(9, (k) * 32 + 48, GP4)
+#define PW_NOLOAD(vd, off, base)
+#define PW_CHUNKA(OP0)                                               \
+	LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3) LA1Q(8, 0, GP4) LA1Q(9, 16, GP4) \
+	PW_STEPA(0, OP0, LA1Q) PW_STEPA(1, DADDS, LA1Q) PW_STEPA(2, DADDS, LA1Q) PW_STEPA(3, DADDS, LA1Q) \
+	PW_STEPA(4, DADDS, LA1Q) PW_STEPA(5, DADDS, LA1Q) PW_STEPA(6, DADDS, LA1Q) PW_STEPA(7, DADDS, PW_NOLOAD)
 
 /* requant accumulators (lo, hi) of one pixel with bias (bl, bh), mult (ml, mh), shift (sl, sh),
  * zero z, 2^(bits-1) o, 2^(bits-1) - 1 m and narrowing selector n; narrow into tmp and store
@@ -1237,9 +1250,7 @@ static void pwq16_group(const uint8_t *x, size_t b0, size_t b1, int ci, const in
 			register const uint8_t *i2 __asm__("$10") = xb + 2 * ci;
 			register const uint8_t *i3 __asm__("$11") = xb + 3 * ci;
 			register const int8_t *pw __asm__("$12") = wp + (size_t)og * (size_t)ncp * 32;
-			__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
-			                 PW_STEP_OP(0, DOTPS) PW_STEP(1) PW_STEP(2) PW_STEP(3)
-			                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
+			__asm__ volatile(PW_CHUNKA(DOTPS)
 			                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
 		}
 		for (c0 = 16; c0 < ci; c0 += 16) {
@@ -1248,9 +1259,7 @@ static void pwq16_group(const uint8_t *x, size_t b0, size_t b1, int ci, const in
 			register const uint8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
 			register const uint8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
 			register const int8_t *pw __asm__("$12") = wp + ((size_t)og * ncp + c0 / 2) * 32;
-			__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
-			                 PW_STEP(0) PW_STEP(1) PW_STEP(2) PW_STEP(3)
-			                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
+			__asm__ volatile(PW_CHUNKA(DADDS)
 			                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
 		}
 		{
@@ -1279,19 +1288,54 @@ static void pwq16_group(const uint8_t *x, size_t b0, size_t b1, int ci, const in
  *   v24, v25 mid (lo, hi)    v26, v27 mask_even4 / mask_odd4 (reloaded: the dot uses v26, v27)
  *   v28, v29 narrowing selectors    v30 flo    v31 fhi (held for the whole call)
  *   rcp goes into the first pair's freed accumulators (r0..r3) and serves both pairs. */
-#define PWQ32_STEP(k, OP)                                                                         \
-	LU1Q(16, (k) * 32, GP4) LU1Q(17, (k) * 32 + 16, GP4)                                      \
-	LU1Q(18, (k) * 32, GP5) LU1Q(19, (k) * 32 + 16, GP5)                                      \
-	REPI(24, 20, k, DF_H) REPI(25, 21, k, DF_H)                                               \
-	REPI(26, 22, k, DF_H) REPI(27, 23, k, DF_H)                                               \
-	OP(0, 16, 24, DF_H) OP(1, 17, 24, DF_H) OP(2, 18, 24, DF_H) OP(3, 19, 24, DF_H)           \
-	OP(4, 16, 25, DF_H) OP(5, 17, 25, DF_H) OP(6, 18, 25, DF_H) OP(7, 19, 25, DF_H)           \
-	OP(8, 16, 26, DF_H) OP(9, 17, 26, DF_H) OP(10, 18, 26, DF_H) OP(11, 19, 26, DF_H)         \
-	OP(12, 16, 27, DF_H) OP(13, 17, 27, DF_H) OP(14, 18, 27, DF_H) OP(15, 19, 27, DF_H)
-#define PWQ32_CHUNK(OP0)                                                                          \
+/* One pair k: all of a weight register's sums together, then the next pair's weights straight into it (L, an aligned load at NO), so
+ * that the load hides behind the following sums. I0..I3: more loads to hide halfway. */
+#define PWQ32_PAIRK(k, OP, L, NO, I0, I1, I2, I3)                                                 \
+	REPI(24, 20, k, DF_H) REPI(25, 21, k, DF_H) REPI(26, 22, k, DF_H) REPI(27, 23, k, DF_H)   \
+	OP(0, 16, 24, DF_H) OP(4, 16, 25, DF_H) I0 OP(8, 16, 26, DF_H) OP(12, 16, 27, DF_H) L(16, (NO), GP4)      \
+	OP(1, 17, 24, DF_H) OP(5, 17, 25, DF_H) I1 OP(9, 17, 26, DF_H) OP(13, 17, 27, DF_H) L(17, (NO) + 16, GP4) \
+	OP(2, 18, 24, DF_H) OP(6, 18, 25, DF_H) I2 OP(10, 18, 26, DF_H) OP(14, 18, 27, DF_H) L(18, (NO), GP5)     \
+	OP(3, 19, 24, DF_H) OP(7, 19, 25, DF_H) I3 OP(11, 19, 26, DF_H) OP(15, 19, 27, DF_H) L(19, (NO) + 16, GP5)
+#define PWQ32_NOLOAD(vd, off, base)
+#define PWQ32_NEXT(k) PWQ32_PAIRK(k, DADDS, LA1Q, 32 * (k) + 32, , , , )
+#define PWQ32_NEXT6 PWQ32_NEXT(1) PWQ32_NEXT(2) PWQ32_NEXT(3) PWQ32_NEXT(4) PWQ32_NEXT(5) PWQ32_NEXT(6)
+/* pair 0 of a chunk; its weights are in v16..v19 already */
+#define PWQ32_FIRST(OP0) PWQ32_PAIRK(0, OP0, LA1Q, 32, , , , )
+/* n >= 1 chunks of 16 inputs. $14 = byte offset of the chunk after this one, $15 = 16 n. The loop starts at pair 1 so that the last
+ * chunk reads nothing beyond its own bytes. */
+#define PWQ32_DOT(OP0)                                                                            \
+	".set push\n\t.set noreorder\n\t"                                                         \
 	LU1Q(20, 0, GP0) LU1Q(21, 0, GP1) LU1Q(22, 0, GP2) LU1Q(23, 0, GP3)                       \
-	PWQ32_STEP(0, OP0) PWQ32_STEP(1, DADDS) PWQ32_STEP(2, DADDS) PWQ32_STEP(3, DADDS)         \
-	PWQ32_STEP(4, DADDS) PWQ32_STEP(5, DADDS) PWQ32_STEP(6, DADDS) PWQ32_STEP(7, DADDS)
+	LA1Q(16, 0, GP4) LA1Q(17, 16, GP4) LA1Q(18, 0, GP5) LA1Q(19, 16, GP5)                     \
+	PWQ32_FIRST(OP0)                                                                          \
+	"beq $14, $15, 2f\n\tnop\n1:\n\t"                                                         \
+	PWQ32_NEXT6                                                                               \
+	PWQ32_PAIRK(7, DADDS, LA1Q, 256, LU1QX(20, GP0, GP6), LU1QX(21, GP1, GP6), LU1QX(22, GP2, GP6), LU1QX(23, GP3, GP6)) \
+	"addiu $14, $14, 16\n\taddiu $12, $12, 256\n\taddiu $13, $13, 256\n\t"                    \
+	PWQ32_FIRST(DADDS)                                                                        \
+	"bne $14, $15, 1b\n\tnop\n2:\n\t"                                                         \
+	PWQ32_NEXT6                                                                               \
+	PWQ32_PAIRK(7, DADDS, PWQ32_NOLOAD, 0, , , , )                                            \
+	".set pop\n\t"
+
+/* v0..v15 (+)= n chunks of four pixels' 16 inputs (any alignment) against two groups' weights (16-byte aligned) */
+static inline __attribute__((always_inline)) void pwq32_dot(const uint8_t *b0, const uint8_t *b1, const uint8_t *b2, const uint8_t *b3,
+                                                            const int8_t *w0, const int8_t *w1, size_t n, int first)
+{
+	register const uint8_t *i0 __asm__("$8") = b0;
+	register const uint8_t *i1 __asm__("$9") = b1;
+	register const uint8_t *i2 __asm__("$10") = b2;
+	register const uint8_t *i3 __asm__("$11") = b3;
+	register const int8_t *pw0 __asm__("$12") = w0;
+	register const int8_t *pw1 __asm__("$13") = w1;
+	register size_t at __asm__("$14") = 16;
+	register size_t end __asm__("$15") = 16 * n;
+
+	if (first)	/* writes the accumulators (DOTPS.h) instead of adding to them */
+		__asm__ volatile(PWQ32_DOT(DOTPS) : "+r"(pw0), "+r"(pw1), "+r"(at) : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(end) : "memory");
+	else
+		__asm__ volatile(PWQ32_DOT(DADDS) : "+r"(pw0), "+r"(pw1), "+r"(at) : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(end) : "memory");
+}
 
 /* half h of pixels A (accumulators al, ah) and B (bl, bh) to GPRs OA, OB; mid in v24/v25,
  * bfp at GP2; rcp in r0..r3 (LOADR loads it there from GP3 once A and B's accumulators,
@@ -1318,27 +1362,7 @@ static void pwq16_group(const uint8_t *x, size_t b0, size_t b1, int ci, const in
 static inline void pwq32_block(const uint8_t *xb, int ci, const int8_t *wg, const int16_t *pm,
                                const int32_t *pb, const float *pr, uint8_t *d0, size_t dst_stride)
 {
-	int c0;
-	{
-		register const uint8_t *i0 __asm__("$8") = xb;
-		register const uint8_t *i1 __asm__("$9") = xb + ci;
-		register const uint8_t *i2 __asm__("$10") = xb + 2 * ci;
-		register const uint8_t *i3 __asm__("$11") = xb + 3 * ci;
-		register const int8_t *pw0 __asm__("$12") = wg;
-		register const int8_t *pw1 __asm__("$13") = wg + (size_t)ci * 16;
-		__asm__ volatile(PWQ32_CHUNK(DOTPS)
-		                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw0), "r"(pw1) : "memory");
-	}
-	for (c0 = 16; c0 < ci; c0 += 16) {
-		register const uint8_t *i0 __asm__("$8") = xb + c0;
-		register const uint8_t *i1 __asm__("$9") = xb + ci + c0;
-		register const uint8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
-		register const uint8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
-		register const int8_t *pw0 __asm__("$12") = wg + (size_t)c0 * 16;
-		register const int8_t *pw1 __asm__("$13") = pw0 + (size_t)ci * 16;
-		__asm__ volatile(PWQ32_CHUNK(DADDS)
-		                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw0), "r"(pw1) : "memory");
-	}
+	pwq32_dot(xb, xb + ci, xb + 2 * ci, xb + 3 * ci, wg, wg + (size_t)ci * 16, (size_t)ci / 16, 1);
 	{
 		register const int16_t *rk __asm__("$24") = mask_odd4;
 		register const void *pk __asm__("$8") = mask_even4;
@@ -1389,36 +1413,74 @@ size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t
 	}
 	return nblk * 4;
 }
-/* Dense 3x3 with a 16-bit sum per kernel row (nseg 3): after rows 0 and 1, every accumulator
- * minus that row's mid is widened (DADDS.w by 4, as QS_R2) into a per-pixel r2 buffer, 128 bytes
- * per pixel in bfp's permuted order (the first row starts from bfp itself); the last row's
- * requant then reads r2 per pixel. v16..v19 r2, v24/v25 the row's mid, v26/v27 masks. */
-#define K3W_PX(p, h, SOFF, DOFF)                                                                  \
-	LU1Q(16, (SOFF), GP0) LU1Q(17, (SOFF) + 16, GP0) LU1Q(18, (SOFF) + 32, GP0) LU1Q(19, (SOFF) + 48, GP0) \
-	SUB(4 * (p) + 2 * (h), 4 * (p) + 2 * (h), 24, DF_H) SUB(4 * (p) + 2 * (h) + 1, 4 * (p) + 2 * (h) + 1, 25, DF_H) \
-	QS_R2(4 * (p) + 2 * (h), 4 * (p) + 2 * (h) + 1, 16, 17, 18, 19, 26, 27)                   \
-	SU1Q(16, (DOFF), GP1) SU1Q(17, (DOFF) + 16, GP1) SU1Q(18, (DOFF) + 32, GP1) SU1Q(19, (DOFF) + 48, GP1)
-/* GP0 = source (bfp: per-pixel step PS = 0, or r2: 128), GP1 = r2, GP2 = the row's mid16 */
-#define K3W_HALF(h, PS)                                                                           \
-	LU1Q(24, 32 * (h), GP2) LU1Q(25, 32 * (h) + 16, GP2)                                      \
-	K3W_PX(0, h, 0 * (PS) + 64 * (h), 0 + 64 * (h)) K3W_PX(1, h, 1 * (PS) + 64 * (h), 128 + 64 * (h)) \
-	K3W_PX(2, h, 2 * (PS) + 64 * (h), 256 + 64 * (h)) K3W_PX(3, h, 3 * (PS) + 64 * (h), 384 + 64 * (h))
-/* PWQ32_PAIR / PWQ32_HALF with r2 read per pixel (pixel pa at GP2 + 128 pa) */
-#define K3Q_PAIR(al, ah, bl, bh, OA, OB, h, pa, pb, r0, r1, r2, r3, LOADR)                        \
-	QS_LOAD4(16, 17, 18, 19, 128 * (pa) + 64 * (h), GP2) QS_LOAD4(20, 21, 22, 23, 128 * (pb) + 64 * (h), GP2) \
-	SUB(al, al, 24, DF_H) SUB(bl, bl, 24, DF_H) SUB(ah, ah, 25, DF_H) SUB(bh, bh, 25, DF_H)   \
+/* Dense 3x3 with a 16-bit sum per kernel row (nseg 3), and 1x1 with one per nibble of x: every sum but the last is kept, minus its mid, as it
+ * is (64 bytes a pixel, 256 a sum), and they all meet in 32 bits in the requant. */
+#define K3S_SUB(p)                                                                                \
+	SUB(4 * (p), 4 * (p), 24, DF_H) SUB(4 * (p) + 1, 4 * (p) + 1, 25, DF_H) SUB(4 * (p) + 2, 4 * (p) + 2, 26, DF_H) SUB(4 * (p) + 3, 4 * (p) + 3, 27, DF_H)
+#define K3S_PUT(p)                                                                                \
+	SU1Q(4 * (p), 64 * (p), GP1) SU1Q(4 * (p) + 1, 64 * (p) + 16, GP1) SU1Q(4 * (p) + 2, 64 * (p) + 32, GP1) SU1Q(4 * (p) + 3, 64 * (p) + 48, GP1)
+/* the kept half h of pixel p, sum i, times the masks me / mo on top of r2 d0..d3 */
+#define K3F_ADD(i, p, h, d0, d1, d2, d3, me, mo)                                                  \
+	LA1Q(24, 256 * (i) + 64 * (p) + 32 * (h), 24) DADDS(d0, 24, me, DF_W) DADDS(d1, 24, mo, DF_W) \
+	LA1Q(25, 256 * (i) + 64 * (p) + 32 * (h) + 16, 24) DADDS(d2, 25, me, DF_W) DADDS(d3, 25, mo, DF_W)
+#define K3F_TWO(h, pa, pb, t0, t1)                                                                \
+	K3F_ADD(0, pa, h, 16, 17, 18, 19, 26, 27) K3F_ADD(1, pa, h, 16, 17, 18, 19, 26, 27)       \
+	K3F_ADD(0, pb, h, 20, 21, 22, 23, 26, 27) K3F_ADD(1, pb, h, 20, 21, 22, 23, 26, 27)
+#define K3F_X16(h, pa, pb, t0, t1)                                                                \
+	LU1Q(t0, 32, GP0) LU1Q(t1, 48, GP0)                                                       \
+	K3F_ADD(0, pa, h, 16, 17, 18, 19, t0, t1) K3F_ADD(0, pb, h, 20, 21, 22, 23, t0, t1)
+/* as PWQ32_PAIR: half h of pixels pa, pb (accumulators al, ah / bl, bh, their mid gone already) */
+#define K3F_PAIR(al, ah, bl, bh, OA, OB, h, pa, pb, r0, r1, r2, r3, KEPT, LOADR)                  \
+	QS_LOAD4(16, 17, 18, 19, 64 * (h), GP2) ORV(20, 16, 16) ORV(21, 17, 17) ORV(22, 18, 18) ORV(23, 19, 19) \
 	QS_R2(al, ah, 16, 17, 18, 19, 26, 27) QS_R2(bl, bh, 20, 21, 22, 23, 26, 27)               \
-	LOADR                                                                                     \
+	KEPT(h, pa, pb, al, ah) LOADR                                                             \
 	QS_EPI2(16, 17, 18, 19, 20, 21, 22, 23, r0, r1, r2, r3)                                   \
 	QS_NARROW(16, 17, 18, 19, 28, 29) QS_NARROW(20, 21, 22, 23, 28, 29)                       \
 	SU1Q(16, 16 * (h), OA) SU1Q(20, 16 * (h), OB)
-#define K3Q_HALF(h)                                                                               \
-	LU1Q(24, 32 * (h), GP1) LU1Q(25, 32 * (h) + 16, GP1)                                      \
-	K3Q_PAIR(2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), GP4, GP5, h, 0, 1,               \
-	         2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h),                                  \
+#define K3F_HALF(h, KEPT)                                                                         \
+	K3F_PAIR(2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), GP4, GP5, h, 0, 1,               \
+	         2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), KEPT,                            \
 	         QS_LOAD4(2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), 64 * (h), GP3))         \
-	K3Q_PAIR(8 + 2 * (h), 9 + 2 * (h), 12 + 2 * (h), 13 + 2 * (h), GP6, GP7, h, 2, 3,         \
-	         2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), )
+	K3F_PAIR(8 + 2 * (h), 9 + 2 * (h), 12 + 2 * (h), 13 + 2 * (h), GP6, GP7, h, 2, 3,         \
+	         2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), KEPT, )
+static const int16_t sum_masks[4][8] __attribute__((aligned(16))) = {
+	{ 4, 0, 4, 0, 4, 0, 4, 0 }, { 0, 4, 0, 4, 0, 4, 0, 4 }, { 64, 0, 64, 0, 64, 0, 64, 0 }, { 0, 64, 0, 64, 0, 64, 0, 64 },
+};
+
+/* keep v0..v15 - mid */
+static inline __attribute__((always_inline)) void k3q32_keep(int16_t *kept, const int16_t *mid)
+{
+	register const int16_t *rm __asm__("$8") = mid;
+	register int16_t *k __asm__("$9") = kept;
+
+	__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(25, 16, GP0) LU1Q(26, 32, GP0) LU1Q(27, 48, GP0) K3S_SUB(0) K3S_SUB(1) K3S_SUB(2) K3S_SUB(3)
+	                 K3S_PUT(0) K3S_PUT(1) K3S_PUT(2) K3S_PUT(3) : : "r"(rm), "r"(k) : "memory");
+}
+
+/* bfp + 4 (v0..v15 - mid) + 4 (kept 0 + kept 1), or 64 kept 0 (nib), requantized and stored */
+static inline __attribute__((always_inline)) void k3q32_finish(const int16_t *kept, int nib, const int16_t *pm, const int32_t *pb, const float *pr,
+                                                               uint8_t *d0, uint8_t *d1, uint8_t *d2, uint8_t *d3)
+{
+	register const void *mk __asm__("$8") = sum_masks;
+	register const int16_t *rm __asm__("$9") = pm;
+	register const int32_t *rb_ __asm__("$10") = pb;
+	register const float *rr __asm__("$11") = pr;
+	register uint8_t *o0 __asm__("$12") = d0;
+	register uint8_t *o1 __asm__("$13") = d1;
+	register uint8_t *o2 __asm__("$14") = d2;
+	register uint8_t *o3 __asm__("$15") = d3;
+	register const int16_t *k __asm__("$24") = kept;
+
+#define K3F_BEGIN                                                                                 \
+	LU1Q(24, 0, GP1) LU1Q(25, 16, GP1) LU1Q(26, 32, GP1) LU1Q(27, 48, GP1) K3S_SUB(0) K3S_SUB(1) K3S_SUB(2) K3S_SUB(3) \
+	LU1Q(26, 0, GP0) LU1Q(27, 16, GP0)
+	if (nib)
+		__asm__ volatile(K3F_BEGIN K3F_HALF(0, K3F_X16) K3F_HALF(1, K3F_X16)
+		                 : : "r"(mk), "r"(rm), "r"(rb_), "r"(rr), "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(k) : "memory");
+	else
+		__asm__ volatile(K3F_BEGIN K3F_HALF(0, K3F_TWO) K3F_HALF(1, K3F_TWO)
+		                 : : "r"(mk), "r"(rm), "r"(rb_), "r"(rr), "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(k) : "memory");
+}
 
 /* Dense 3x3, 4 pixels x 32 outputs (groups og, og + 1), as pwq32_block with K = 9 ci: pixel j's
  * window is three rows of 3 ci raw bytes at bj, bj + rs, bj + 2 rs, in tap order (ky, kx, ci) of
@@ -1427,55 +1489,22 @@ size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t
 static inline void k3q32_block(const uint8_t *b0, const uint8_t *b1, const uint8_t *b2, const uint8_t *b3,
                                size_t rs, int ci, const int8_t *wg, const int16_t *pm, const int32_t *pb,
                                const float *pr, uint8_t *d0, uint8_t *d1, uint8_t *d2, uint8_t *d3,
-                               int nseg, size_t mstride, int32_t *r2)
+                               int nseg, size_t mstride, int16_t *kept, int ry0, int ry1)
 {
 	size_t rb = 3 * (size_t)ci, gstride = 9 * (size_t)ci * 16;
 	int ry;
-	size_t c0;
 
-	for (ry = 0; ry < 3; ry++)
-		for (c0 = 0; c0 < rb; c0 += 16) {
-			size_t o = (size_t)ry * rs + c0;
-			register const uint8_t *i0 __asm__("$8") = b0 + o;
-			register const uint8_t *i1 __asm__("$9") = b1 + o;
-			register const uint8_t *i2 __asm__("$10") = b2 + o;
-			register const uint8_t *i3 __asm__("$11") = b3 + o;
-			register const int8_t *pw0 __asm__("$12") = wg + ((size_t)ry * rb + c0) * 16;
-			register const int8_t *pw1 __asm__("$13") = pw0 + gstride;
-			if (c0 == 0 && (ry == 0 || nseg == 3))
-				__asm__ volatile(PWQ32_CHUNK(DOTPS)
-				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw0), "r"(pw1) : "memory");
-			else
-				__asm__ volatile(PWQ32_CHUNK(DADDS)
-				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw0), "r"(pw1) : "memory");
-			if (nseg == 3 && ry < 2 && c0 + 16 == rb) {	/* row ry done: widen it into r2 */
-				register const void *src __asm__("$8") = ry ? (const void *)r2 : (const void *)pb;
-				register int32_t *dr __asm__("$9") = r2;
-				register const int16_t *rm __asm__("$10") = pm + (size_t)ry * mstride;
-				register const void *me __asm__("$11") = mask_even4;
-				register const void *mo __asm__("$12") = mask_odd4;
-				if (ry)
-					__asm__ volatile(LU1Q(26, 0, GP3) LU1Q(27, 0, GP4) K3W_HALF(0, 128) K3W_HALF(1, 128)
-					                 : : "r"(src), "r"(dr), "r"(rm), "r"(me), "r"(mo) : "memory");
-				else
-					__asm__ volatile(LU1Q(26, 0, GP3) LU1Q(27, 0, GP4) K3W_HALF(0, 0) K3W_HALF(1, 0)
-					                 : : "r"(src), "r"(dr), "r"(rm), "r"(me), "r"(mo) : "memory");
-			}
-		}
+	for (ry = ry0; ry < ry1; ry++) {
+		size_t o = (size_t)ry * rs;
+
+		pwq32_dot(b0 + o, b1 + o, b2 + o, b3 + o, wg + (size_t)ry * rb * 16, wg + (size_t)ry * rb * 16 + gstride, rb / 16, ry == 0 || nseg == 3);
+		if (nseg == 3 && ry < 2)
+			k3q32_keep(kept + 128 * ry, pm + (size_t)ry * mstride);
+	}
+	if (ry1 < 3)
+		return;
 	if (nseg == 3) {
-		register const int16_t *rk __asm__("$24") = mask_odd4;
-		register const void *pk __asm__("$8") = mask_even4;
-		register const int16_t *rm __asm__("$9") = pm + 2 * mstride;
-		register const int32_t *rb_ __asm__("$10") = r2;
-		register const float *rr __asm__("$11") = pr;
-		register uint8_t *o0 __asm__("$12") = d0;
-		register uint8_t *o1 __asm__("$13") = d1;
-		register uint8_t *o2 __asm__("$14") = d2;
-		register uint8_t *o3 __asm__("$15") = d3;
-		__asm__ volatile(LU1Q(26, 0, GP0) LU1Q(27, 0, 24)
-		                 K3Q_HALF(0) K3Q_HALF(1)
-		                 : : "r"(pk), "r"(rk), "r"(rm), "r"(rb_), "r"(rr), "r"(o0), "r"(o1), "r"(o2), "r"(o3)
-		                 : "memory");
+		k3q32_finish(kept, 0, pm + 2 * mstride, pb, pr, d0, d1, d2, d3);
 		return;
 	}
 	{
@@ -1495,47 +1524,216 @@ static inline void k3q32_block(const uint8_t *b0, const uint8_t *b1, const uint8
 	}
 }
 
+#define NIB_BYTES 2048
+
+/* high nibbles of n bytes (n % 32 == 0) to h, low ones to l */
+static void nib_split(const uint8_t *x, size_t n, uint8_t *h, uint8_t *l)
+{
+	size_t i;
+
+	for (i = 0; i < n; i += 32) {
+		register const uint8_t *s __asm__("$8") = x + i;
+		register uint8_t *a __asm__("$9") = h + i;
+		register uint8_t *b __asm__("$10") = l + i;
+
+		__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) SRLI(2, 0, 4, DF_B) SRLI(3, 1, 4, DF_B) ANDIB(0, 0, 15) ANDIB(1, 1, 15)
+		                 SU1Q(2, 0, GP1) SU1Q(3, 16, GP1) SU1Q(0, 0, GP2) SU1Q(1, 16, GP2) : : "r"(s), "r"(a), "r"(b) : "memory");
+	}
+}
+
+size_t ojzdl_pw_nib_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t *wp, int co,
+                            const int16_t *mid16, const int32_t *bfp, const float *rcpp,
+                            int lo, int hi, uint8_t *dst, size_t dst_stride)
+{
+	uint8_t hb[NIB_BYTES] __attribute__((aligned(16))), lb[NIB_BYTES] __attribute__((aligned(16)));
+	int16_t kept[4 * 32] __attribute__((aligned(16)));
+	float flo[4] __attribute__((aligned(16))) = { (float)lo, (float)lo, (float)lo, (float)lo };
+	float fhi[4] __attribute__((aligned(16))) = { (float)hi, (float)hi, (float)hi, (float)hi };
+	size_t K = (size_t)ci, step = NIB_BYTES / (4 * K) * 4, n4 = npx & ~(size_t)3, p0, p;
+	int og;
+
+	if (!step)
+		return 0;
+	for (p0 = 0; p0 < n4; p0 += step) {
+		size_t n = n4 - p0 < step ? n4 - p0 : step;
+
+		nib_split(x + p0 * K, n * K, hb, lb);
+		{
+			register const uint8_t *a0 __asm__("$8") = nsel_lo;
+			register const uint8_t *a1 __asm__("$9") = nsel_hi;
+			register const float *a2 __asm__("$10") = flo;
+			register const float *a3 __asm__("$11") = fhi;
+			__asm__ volatile(LU1Q(28, 0, GP0) LU1Q(29, 0, GP1) LU1Q(30, 0, GP2) LU1Q(31, 0, GP3)
+			                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "m"(flo), "m"(fhi) : "memory");
+		}
+		for (og = 0; og < co / 16; og += 2)
+			for (p = 0; p < n; p += 4) {
+				const uint8_t *h = hb + p * K, *l = lb + p * K;
+				const int8_t *w = wp + (size_t)og * K * 16;
+				uint8_t *d = dst + (p0 + p) * dst_stride + (size_t)og * 16;
+
+				pwq32_dot(h, h + K, h + 2 * K, h + 3 * K, w, w + K * 16, K / 16, 1);
+				k3q32_keep(kept, mid16 + 16 * og);
+				pwq32_dot(l, l + K, l + 2 * K, l + 3 * K, w, w + K * 16, K / 16, 1);
+				k3q32_finish(kept, 1, mid16 + 16 * og, bfp + 16 * og, rcpp + 16 * og, d, d + dst_stride, d + 2 * dst_stride, d + 3 * dst_stride);
+			}
+	}
+	return n4;
+}
+
+/* 4 pixels x 16 outputs of the same (the co % 32 == 16 tail): PW_STEP's map, v0..v7 accumulators, v8..v17 dot; v18, v19 the row's
+ * mid, r2 (64 bytes a pixel) in v8..v11 / v12..v15; held: v24, v25 masks, v26, v27 narrowing selectors, v30 flo, v31 fhi */
+#define K3W16_PX(p, SOFF)                                                                         \
+	QS_LOAD4(8, 9, 10, 11, SOFF, GP0)                                                         \
+	SUB(2 * (p), 2 * (p), 18, DF_H) SUB(2 * (p) + 1, 2 * (p) + 1, 19, DF_H)                   \
+	QS_R2(2 * (p), 2 * (p) + 1, 8, 9, 10, 11, 24, 25)                                         \
+	SU1Q(8, 64 * (p), GP1) SU1Q(9, 64 * (p) + 16, GP1) SU1Q(10, 64 * (p) + 32, GP1) SU1Q(11, 64 * (p) + 48, GP1)
+#define K3Q16_PAIR(al, ah, bl, bh, OA, OB, SA, SB, LOADR)                                         \
+	QS_LOAD4(8, 9, 10, 11, SA, GP4) QS_LOAD4(12, 13, 14, 15, SB, GP4)                         \
+	SUB(al, al, 18, DF_H) SUB(bl, bl, 18, DF_H) SUB(ah, ah, 19, DF_H) SUB(bh, bh, 19, DF_H)   \
+	QS_R2(al, ah, 8, 9, 10, 11, 24, 25) QS_R2(bl, bh, 12, 13, 14, 15, 24, 25)                 \
+	LOADR                                                                                     \
+	QS_EPI2(8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3)                                         \
+	QS_NARROW(8, 9, 10, 11, 26, 27) QS_NARROW(12, 13, 14, 15, 26, 27)                         \
+	SU1Q(8, 0, OA) SU1Q(12, 0, OB)
+
+static void k3q16_block(uint8_t const *const *b, size_t rs, int ci, const int8_t *wg, const int16_t *pm, const int32_t *pb,
+                        const float *pr, uint8_t *const *d, int nseg, size_t mstride, int32_t *r2)
+{
+	size_t rb = 3 * (size_t)ci, c0;
+	int ry;
+
+	for (ry = 0; ry < 3; ry++) {
+		for (c0 = 0; c0 < rb; c0 += 16) {
+			size_t o = (size_t)ry * rs + c0;
+			register const uint8_t *i0 __asm__("$8") = b[0] + o;
+			register const uint8_t *i1 __asm__("$9") = b[1] + o;
+			register const uint8_t *i2 __asm__("$10") = b[2] + o;
+			register const uint8_t *i3 __asm__("$11") = b[3] + o;
+			register const int8_t *pw __asm__("$12") = wg + ((size_t)ry * rb + c0) * 16;
+
+			if (c0 == 0 && (ry == 0 || nseg == 3))
+				__asm__ volatile(PW_CHUNKA(DOTPS)
+				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
+			else
+				__asm__ volatile(PW_CHUNKA(DADDS)
+				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
+		}
+		if (nseg == 3 && ry < 2) {	/* the row's sums, widened into r2 */
+			register const void *src __asm__("$8") = ry ? (const void *)r2 : (const void *)pb;
+			register int32_t *dr __asm__("$9") = r2;
+			register const int16_t *rm __asm__("$10") = pm + (size_t)ry * mstride;
+
+			if (ry)
+				__asm__ volatile(LU1Q(18, 0, GP2) LU1Q(19, 16, GP2) K3W16_PX(0, 0) K3W16_PX(1, 64) K3W16_PX(2, 128) K3W16_PX(3, 192)
+				                 : : "r"(src), "r"(dr), "r"(rm) : "memory");
+			else
+				__asm__ volatile(LU1Q(18, 0, GP2) LU1Q(19, 16, GP2) K3W16_PX(0, 0) K3W16_PX(1, 0) K3W16_PX(2, 0) K3W16_PX(3, 0)
+				                 : : "r"(src), "r"(dr), "r"(rm) : "memory");
+		}
+	}
+	{
+		register uint8_t *o0 __asm__("$8") = d[0];
+		register uint8_t *o1 __asm__("$9") = d[1];
+		register uint8_t *o2 __asm__("$10") = d[2];
+		register uint8_t *o3 __asm__("$11") = d[3];
+		register const int32_t *rb_ __asm__("$12") = nseg == 3 ? r2 : pb;
+		register const float *rr __asm__("$13") = pr;
+		register const int16_t *rm __asm__("$14") = pm + (nseg == 3 ? 2 * mstride : 0);
+
+		if (nseg == 3)
+			__asm__ volatile(LU1Q(18, 0, GP6) LU1Q(19, 16, GP6)
+			                 K3Q16_PAIR(0, 1, 2, 3, GP0, GP1, 0, 64, QS_LOAD4(0, 1, 2, 3, 0, GP5))
+			                 K3Q16_PAIR(4, 5, 6, 7, GP2, GP3, 128, 192, )
+			                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(rb_), "r"(rr), "r"(rm) : "memory");
+		else
+			__asm__ volatile(LU1Q(18, 0, GP6) LU1Q(19, 16, GP6)
+			                 K3Q16_PAIR(0, 1, 2, 3, GP0, GP1, 0, 0, QS_LOAD4(0, 1, 2, 3, 0, GP5))
+			                 K3Q16_PAIR(4, 5, 6, 7, GP2, GP3, 0, 0, )
+			                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(rb_), "r"(rr), "r"(rm) : "memory");
+	}
+}
+
+/* the windows and outputs of pixels p..p+3 in row order; past the end the last pixel repeats into junk */
+static inline void k3_four(size_t p, size_t np, int ow, const uint8_t *band, size_t ys, size_t xs, uint8_t *dst, size_t dst_stride,
+                           uint8_t *junk, int *oy, int *ox, const uint8_t **b, uint8_t **d)
+{
+	int j;
+
+	for (j = 0; j < 4; j++) {
+		if (p + (size_t)j < np) {
+			b[j] = band + (size_t)*oy * ys + (size_t)*ox * xs;
+			d[j] = dst + (p + (size_t)j) * dst_stride;
+			if (++*ox == ow)
+				*ox = 0, ++*oy;
+		} else {
+			b[j] = b[j - 1];
+			d[j] = junk;
+		}
+	}
+}
+
+/* 32 outputs of a 3x3 read 288 ci bytes of weights: from ci 112 on they do not stay in L1 (32 KB) beside anything else, and every
+ * four pixels fetched them again from L2. With a sum per kernel row (nseg 3) a row's third of them sweeps K3_SPLIT_PX pixels
+ * before the next row's does; the pixels' kept sums wait in between. */
+#define K3_SPLIT_W 28672
+#define K3_SPLIT_PX 96
+
 void ojzdl_k3_dadds_qs_mxu2(const uint8_t *band, size_t rs, int oh, int ow, int stride, int ci,
                             const int8_t *wp, int co, int nseg, const int16_t *mid16, const int32_t *bfp,
                             const float *rcpp, int lo, int hi, uint8_t *dst, size_t dst_stride)
 {
 	uint8_t junk[32] __attribute__((aligned(16)));
-	int32_t r2[4 * 32] __attribute__((aligned(16)));
-	size_t np = (size_t)oh * (size_t)ow, gstride = 9 * (size_t)ci * 16, p, xs = (size_t)stride * (size_t)ci;
+	int split = nseg == 3 && 288 * (size_t)ci > K3_SPLIT_W;
+	int32_t r2[split ? K3_SPLIT_PX * 32 : 4 * 32] __attribute__((aligned(16)));
+	size_t np = (size_t)oh * (size_t)ow, gstride = 9 * (size_t)ci * 16, p, p0, xs = (size_t)stride * (size_t)ci;
 	size_t ys = (size_t)stride * rs;
-	int og, j;
+	const uint8_t *b[4];
+	uint8_t *d[4];
+	int og, ry, oy, ox;
 	float flo[4] __attribute__((aligned(16))) = { (float)lo, (float)lo, (float)lo, (float)lo };
 	float fhi[4] __attribute__((aligned(16))) = { (float)hi, (float)hi, (float)hi, (float)hi };
 
 	{
-		register const uint8_t *p0 __asm__("$8") = nsel_lo;
-		register const uint8_t *p1 __asm__("$9") = nsel_hi;
-		register const float *p2 __asm__("$10") = flo;
-		register const float *p3 __asm__("$11") = fhi;
+		register const uint8_t *a0 __asm__("$8") = nsel_lo;
+		register const uint8_t *a1 __asm__("$9") = nsel_hi;
+		register const float *a2 __asm__("$10") = flo;
+		register const float *a3 __asm__("$11") = fhi;
 		__asm__ volatile(LU1Q(28, 0, GP0) LU1Q(29, 0, GP1) LU1Q(30, 0, GP2) LU1Q(31, 0, GP3)
-		                 : : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "m"(flo), "m"(fhi) : "memory");
+		                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "m"(flo), "m"(fhi) : "memory");
 	}
-	for (og = 0; og < co / 16; og += 2) {
+	for (og = 0; og + 2 <= co / 16; og += 2) {
 		const int8_t *wg = wp + (size_t)og * gstride;
-		int oy = 0, ox = 0;
+		uint8_t *dg = dst + (size_t)og * 16;
+		int y0 = 0, x0 = 0;
 
-		for (p = 0; p < np; p += 4) {
-			const uint8_t *b[4];
-			uint8_t *d[4];
+		for (p0 = 0; p0 < np; p0 += split ? K3_SPLIT_PX : np) {
+			size_t p1 = split && np - p0 > K3_SPLIT_PX ? p0 + K3_SPLIT_PX : np;
 
-			for (j = 0; j < 4; j++) {
-				if (p + (size_t)j < np) {
-					b[j] = band + (size_t)oy * ys + (size_t)ox * xs;
-					d[j] = dst + (p + (size_t)j) * dst_stride + (size_t)og * 16;
-					if (++ox == ow)
-						ox = 0, oy++;
-				} else {	/* tail: repeat the last pixel into a scratch output */
-					b[j] = b[j - 1];
-					d[j] = junk;
+			oy = y0, ox = x0;
+			for (ry = 0; ry < 3; ry += split ? 1 : 3) {
+				oy = y0, ox = x0;
+				for (p = p0; p < p1; p += 4) {
+					k3_four(p, np, ow, band, ys, xs, dg, dst_stride, junk, &oy, &ox, b, d);
+					k3q32_block(b[0], b[1], b[2], b[3], rs, ci, wg, mid16 + 16 * og, bfp + 16 * og, rcpp + 16 * og, d[0], d[1], d[2], d[3],
+					            nseg, (size_t)co, (int16_t *)(void *)(r2 + (split ? (p - p0) * 32 : 0)), split ? ry : 0, split ? ry + 1 : 3);
 				}
 			}
-			k3q32_block(b[0], b[1], b[2], b[3], rs, ci, wg, mid16 + 16 * og, bfp + 16 * og, rcpp + 16 * og,
-			            d[0], d[1], d[2], d[3], nseg, (size_t)co, r2);
+			y0 = oy, x0 = ox;
+		}
+	}
+	if (co & 16) {
+		{
+			register const void *a0 __asm__("$8") = mask_even4;
+			register const void *a1 __asm__("$9") = mask_odd4;
+			register const void *a2 __asm__("$10") = nsel_lo;
+			register const void *a3 __asm__("$11") = nsel_hi;
+			__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(25, 0, GP1) LU1Q(26, 0, GP2) LU1Q(27, 0, GP3)
+			                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3) : "memory");
+		}
+		for (p = 0, oy = 0, ox = 0; p < np; p += 4) {
+			k3_four(p, np, ow, band, ys, xs, dst + (size_t)og * 16, dst_stride, junk, &oy, &ox, b, d);
+			k3q16_block(b, rs, ci, wp + (size_t)og * gstride, mid16 + 16 * og, bfp + 16 * og, rcpp + 16 * og, d, nseg, (size_t)co, r2);
 		}
 	}
 }

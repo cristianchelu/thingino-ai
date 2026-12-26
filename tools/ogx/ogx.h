@@ -33,6 +33,12 @@ uint8_t *ogx_alloc_blob(long size);		/* page-aligned anonymous mapping, NULL on 
 void ogx_free_blob(uint8_t *buf, long size);	/* for a buffer that was not handed to ogx_load_owned */
 void ogx_free(struct ogx *m);
 
+/* Let m work in the memory of another model of at least its size (ogx_run is never concurrent). -1: does not fit, nothing changed.
+ * Free m first. Tensors of either are only valid until the other runs. */
+int ogx_share_arena(struct ogx *m, const struct ogx *with);
+/* Swap height and width of every tensor: the same net on a picture of the turned SHAPE (224x128 <-> 128x224), without a second copy of
+ * its weights. The picture itself is not rotated. 0, or -1 (an op that is not square: nothing changed). Not for the NNA engines. */
+int ogx_transpose(struct ogx *m);
 int ogx_ntensors(const struct ogx *m);
 /* tensor info: dims (rank 3/4 NHWC -> h, w, c) and size in bytes */
 long ogx_tensor_bytes(const struct ogx *m, int t);

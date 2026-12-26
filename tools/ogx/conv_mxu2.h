@@ -24,10 +24,12 @@
 #endif
 
 /* one conv's prepared data: w [ocp][kp] int8 (ocp = oc rounded up to 4, kp = taps*ic up to 16, zero
- * filled), fold [oc] = 128 * sum(w), optional wi16 for small-ic 1x1 outputs-in-lanes kernel */
+ * filled), fold [oc] = 128 * sum(w), optional wi16 for small-ic 1x1 outputs-in-lanes kernel, optional wr for a 4x4
+ * patch conv of a picture (3 or 4 channels): [oc][4 rows][16], a row's bytes past 4 * ic are zero */
 struct mx2conv {
 	int8_t *w;
 	int16_t *wi16;
+	int8_t *wr;
 	int32_t *fold;
 	int kp, ocp;
 };
@@ -64,6 +66,7 @@ struct mx2qs {
 	int32_t *bfp_mid;	/* [oc] permuted B + 128 * T + 4 * mid */
 	float *rcpp;		/* [oc] permuted exact zero-correction rcp */
 	int dadds_ok, x_lo, x_hi;
+	int nib;		/* 1x1 over the two nibbles of x (ojzdl_pw_nib_qs_mxu2) instead: any x, dadds_ok 0; mid16 for x in 0..15, bfp_mid with 4 * 17 * mid */
 	int taps;		/* wp16 holds 1x1 (1) or dense 3x3 (9, K = 9 ic) weights */
 	int nseg;		/* 16-bit segments of K: 1, or 3 (one per kernel row of a dense 3x3; mid16 is [3][oc]) */
 };
